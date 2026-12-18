@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Location Tracker — Admin Dashboard (Google Maps)</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Login Overlay -->
+  <div id="login-overlay" class="overlay hidden">
+    <div class="modal-card">
+      <div class="modal-brand">
+        <span class="dot-live"></span>
+        <h2>Location Tracker Admin</h2>
+      </div>
+      <p class="muted">Đăng nhập để quản lý thiết bị và xem lịch sử lộ trình trên Google Maps.</p>
+      <form id="login-form">
+        <label>
+          <span>Tên đăng nhập</span>
+          <input type="text" id="login-username" value="admin" required autocomplete="username" />
+        </label>
+        <label>
+          <span>Mật khẩu</span>
+          <input type="password" id="login-password" required autocomplete="current-password" />
+        </label>
+        <div id="login-error" class="error-msg hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">Đăng nhập</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Settings Modal (Google Maps API Key) -->
+  <div id="settings-overlay" class="overlay hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Cài đặt Google Maps API</h3>
+        <button id="btn-close-settings" class="btn-icon" title="Đóng">✕</button>
+      </div>
+      <p class="muted">
+        Nhập Google Maps JavaScript API Key để hiển thị bản đồ (ưu tiên dùng key từ ENV của server nếu đã cấu hình; key nhập ở đây được lưu trên trình duyệt của bạn).
+      </p>
+      <label>
+        <span>Google Maps JavaScript API Key</span>
+        <input type="text" id="input-maps-key" placeholder="AIzaSy..." />
+      </label>
+      <div class="modal-actions">
+        <button id="btn-clear-maps-key" class="btn btn-ghost">Xóa key local</button>
+        <button id="btn-save-maps-key" class="btn btn-primary">Lưu & Tải bản đồ</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div class="app-shell">
+    <!-- Topbar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="dot-live"></span>
+        <h1>Location Tracker</h1>
+        <span class="badge badge-tls">HTTPS</span>
+        <span id="quota-badge" class="badge badge-info" title="Lượt gọi Reverse Geocoding API hôm nay">
+          Geocode: 0 / 0
+        </span>
+      </div>
+      <div class="topbar-right">
+        <button id="btn-settings" class="btn btn-ghost">⚙ Google Maps Key</button>
+        <button id="btn-logout" class="btn btn-ghost hidden">Đăng xuất</button>
+      </div>
+    </header>
+
+    <div class="main-layout">
+      <!-- Left Sidebar: Devices -->
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <h3>Thiết bị <span id="device-count" class="count-pill">0</span></h3>
+          <button id="btn-refresh-devices" class="btn btn-sm btn-ghost" title="Làm mới danh sách">↻</button>
+        </div>
+        <div class="search-box">
+          <input type="text" id="device-search" placeholder="Tìm theo ID hoặc tên thiết bị..." />
+        </div>
+        <div id="device-list" class="device-list">
+          <div class="empty-state">Đang tải danh sách thiết bị...</div>
+        </div>
+      </aside>
+
+      <!-- Right Workspace: Filters + Map + Replay + Table -->
+      <main class="workspace">
+        <!-- Filter Toolbar -->
+        <section class="toolbar">
+          <div class="presets">
+            <button class="btn btn-sm btn-chip" data-hours="1">1h</button>
+            <button class="btn btn-sm btn-chip active" data-hours="24">24h</button>
+            <button class="btn btn-sm btn-chip" data-hours="168">7 ngày</button>
+            <button class="btn btn-sm btn-chip" data-hours="720">30 ngày</button>
+          </div>
+          <div class="date-range">
+            <label>Từ <input type="datetime-local" id="filter-from" /></label>
+            <label>Đến <input type="datetime-local" id="filter-to" /></label>
+            <button id="btn-load-history" class="btn btn-sm btn-primary">Tải lộ trình</button>
+          </div>
+          <div class="toolbar-toggles">
+            <label class="toggle"><input type="checkbox" id="chk-markers" checked /> Điểm lịch sử</label>
+            <label class="toggle"><input type="checkbox" id="chk-stays" checked /> Điểm dừng</label>
+            <label class="toggle"><input type="checkbox" id="chk-autorefresh" /> Auto 10s</label>
+            <button id="btn-resolve-all" class="btn btn-sm btn-accent" disabled title="Lazy Reverse Geocode cho các ô geohash chưa có trong cache">
+              📍 Tra địa chỉ lộ trình
+            </button>
+          </div>
+        </section>
+
+        <!-- Map Container -->
+        <section class="map-section">
+          <div id="map" class="map-canvas"></div>
+          <div id="map-placeholder" class="map-placeholder">
+            <div class="placeholder-card">
+              <h3>Chưa có Google Maps API Key</h3>
+              <p class="muted">
+                Cấu hình <code>GOOGLE_MAPS_API_KEY</code> trong file <code>.env</code> của server hoặc bấm nút bên dưới để nhập API Key trực tiếp và hiển thị Google Maps.
+              </p>
+              <button id="btn-open-settings-inline" class="btn btn-primary">Nhập Google Maps API Key</button>
+            </div>
+          </div>
+
+          <!-- Floating Summary Strip -->
+          <div id="track-summary" class="track-summary hidden">
+            <span><strong id="sum-device">—</strong></span>
+            <span>Điểm: <strong id="sum-points">0</strong></span>
+            <span>Quãng đường: <strong id="sum-distance">0 km</strong></span>
+            <span>Điểm dừng: <strong id="sum-stays">0</strong></span>
+          </div>
+        </section>
+
+        <!-- Replay Bar -->
+        <section id="replay-bar" class="replay-bar hidden">
+          <button id="btn-replay-toggle" class="btn btn-sm btn-primary">▶ Phát lại</button>
+          <select id="replay-speed" class="select-sm">
+            <option value="500">1x</option>
+            <option value="180" selected>3x</option>
+            <option value="60">8x</option>
+          </select>
+          <input type="range" id="replay-slider" min="0" max="0" value="0" />
+          <span id="replay-label" class="replay-label">0 / 0</span>
+        </section>
+
+        <!-- History Table -->
+        <section class="table-section">
+          <div class="table-header">
+            <h4>Lịch sử điểm (<span id="table-count">0</span>)</h4>
+            <span id="status-toast" class="status-toast"></span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Thời gian</th>
+                  <th>Tọa độ</th>
+                  <th>Địa chỉ (Lazy Cache)</th>
+                  <th>Tốc độ</th>
+                  <th>Chính xác</th>
+                  <th>Pin</th>
+                </tr>
+              </thead>
+              <tbody id="history-tbody">
+                <tr><td colspan="7" class="empty-cell">Chọn một thiết bị ở cột bên trái để xem lịch sử lộ trình.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
