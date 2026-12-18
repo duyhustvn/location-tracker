@@ -119,6 +119,7 @@ input:focus { border-color: var(--primary); }
   font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600;
 }
 .badge-tls { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.4); }
+.badge-map { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.4); }
 .badge-info { background: rgba(59, 130, 246, 0.16); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.35); }
 
 .main-layout { display: flex; flex: 1; min-height: 0; }
@@ -192,7 +193,7 @@ input:focus { border-color: var(--primary); }
   background: var(--bg); padding: 2px 6px; border-radius: 4px; font-size: 12px;
 }
 .track-summary {
-  position: absolute; top: 10px; left: 10px; z-index: 5;
+  position: absolute; top: 10px; left: 52px; z-index: 450;
   background: rgba(15, 23, 42, 0.88);
   border: 1px solid var(--border);
   backdrop-filter: blur(6px);
@@ -240,10 +241,26 @@ tbody tr.selected { background: rgba(59, 130, 246, 0.22); }
 .addr-missing { color: var(--muted); font-style: italic; }
 .addr-cell { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* Google Maps InfoWindow override for dark text */
+/* Popup & InfoWindow */
 .iw-box { color: #0f172a; font-size: 12.5px; line-height: 1.45; max-width: 280px; }
 .iw-title { font-weight: 700; margin-bottom: 4px; color: #1e3a8a; }
 .iw-addr { margin: 5px 0; padding: 5px 7px; background: #f1f5f9; border-radius: 5px; font-weight: 500; }
+.maplibregl-popup-content { border-radius: 9px !important; padding: 10px 12px !important; box-shadow: 0 8px 24px rgba(0,0,0,0.35) !important; }
+.maplibregl-popup-close-button { color: #475569; font-size: 16px; padding: 2px 6px; }
+.ml-stay-pin {
+  width: 24px; height: 24px; border-radius: 50%;
+  background: #f59e0b; border: 2px solid #ffffff; color: #ffffff;
+  font-size: 10px; font-weight: 700; display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 2px 6px rgba(0,0,0,0.4); cursor: pointer;
+}
+.ml-replay-pin {
+  width: 20px; height: 20px; border-radius: 50%;
+  background: #a855f7; border: 3px solid #ffffff;
+  box-shadow: 0 0 12px rgba(168, 85, 247, 0.85);
+}
+.leaflet-container { background: #0b1220; font-family: inherit; }
+.leaflet-popup-content-wrapper { border-radius: 9px !important; }
+.leaflet-div-icon-clean { background: transparent; border: none; }
 
 @media (max-width: 900px) {
   .main-layout { flex-direction: column; }

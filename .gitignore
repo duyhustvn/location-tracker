@@ -1,7 +1,9 @@
-# Secrets, certs & release bundles
+# Secrets, certs, map tiles & release bundles
 .env
 server/.env
 server/certs/
+server/tiles/*.pmtiles
+server/tiles/*.osm.pbf
 dist/
 
 # Rust

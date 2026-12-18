@@ -18,7 +18,8 @@ Hệ thống theo dõi vị trí GPS định kỳ (chạy nền Android & iOS, *
   - **ClickHouse**: Lưu bảng lịch sử `locations` (nén Gorilla/Delta/ZSTD còn ~8–12 bytes/dòng, TTL 90 ngày, sẵn sàng nâng cấp S3 Tiered Storage cho 6 tháng – nhiều năm).
   - **PostgreSQL + PostGIS**: Lưu bảng `devices` và bảng `geocode_cache` (kèm GiST Spatial Index `ST_DWithin(20m)`).
   - **Redis**: Trạng thái nóng thiết bị (`device:state:*`, `devices:last_seen`, `devices:geo`), L1 Geocode Cache (`MGET`), Singleflight Lock (`SETNX`), và bộ đếm hạn mức ngày (`DAILY_GEOCODE_LIMIT`).
-  - **Admin Dashboard Google Maps (`server/static/`)**: Vẽ Polyline hướng di chuyển, điểm đầu/cuối, điểm dừng (Stay points), Lazy Geocode khi click điểm hoặc tra toàn bộ lộ trình, và thanh Replay.
+  - **Admin Dashboard Self-Hosted (`server/static/`)**: Mặc định chạy **100% Self-hosted (MapLibre GL JS + `vietnam.pmtiles` + font tiếng Việt & sprites nội bộ, không cần Google Maps API Key)** kèm tùy chọn chuyển sang **Google Maps** nếu nhập Key; vẽ Polyline, điểm đầu/cuối, điểm dừng (Stay points), Lazy Geocode khi click điểm hoặc tra toàn lộ trình, và thanh Replay.
+  - **Self-hosted Nominatim (`lt_nominatim`)**: Đổi tọa độ → địa chỉ ngay trên server (`127.0.0.1:8080`, bản đồ VN, `$0` tiền API, lưu DB vĩnh viễn hợp pháp theo ODbL).
 
 ---
 
@@ -53,9 +54,19 @@ Nhớ đổi các giá trị bảo mật trước khi chạy public:
 
 *(Nếu đổi mật khẩu DB `POSTGRES_PASSWORD` / `CLICKHOUSE_PASSWORD`, đặt thêm cùng giá trị đó vào file `.env` ở thư mục gốc ngang hàng `docker-compose.yml`).*
 
-### Bước 4: Mở firewall cổng 8443 và khởi chạy toàn bộ stack
+### Bước 4: Tải dữ liệu bản đồ Self-hosted (Việt Nam) & khởi chạy toàn bộ stack
 ```bash
 cd /opt/location-tracker
+# 1. Trích xuất bản đồ Vector Việt Nam (~900 MB, ~30 giây) -> server/tiles/vietnam.pmtiles
+./server/scripts/download_vietnam_pmtiles.sh
+# 2. Tải dữ liệu OSM Việt Nam (~320 MB) để Self-hosted Nominatim import offline
+curl -fSL https://download.geofabrik.de/asia/vietnam-latest.osm.pbf -o server/tiles/vietnam-latest.osm.pbf
+# 3. Trỏ server/.env về Self-hosted Nominatim & lưu cache vĩnh viễn (ODbL):
+#    NOMINATIM_URL=http://127.0.0.1:8080
+#    GEOCODE_CACHE_TTL_DAYS=0
+#    GEOCODE_RATE_LIMIT_PER_SEC=50
+#    DAILY_GEOCODE_LIMIT=1000000
+
 sudo ufw allow 8443/tcp
 docker compose up -d --build
 docker compose ps
@@ -64,7 +75,7 @@ Kiểm tra hoạt động:
 ```bash
 curl --cacert server/certs/ca.pem https://<PUBLIC_IP>:8443/api/v1/health
 ```
-Mở trang quản trị Google Maps tại `https://<PUBLIC_IP>:8443/`.
+Mở trang quản trị bản đồ Self-hosted tại `https://<PUBLIC_IP>:8443/` *(không cần Google Maps API Key)*.
 
 ---
 

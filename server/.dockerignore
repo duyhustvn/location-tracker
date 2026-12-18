@@ -1,4 +1,5 @@
 target/
 certs/
+tiles/
 .env
 *.log

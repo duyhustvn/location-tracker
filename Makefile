@@ -28,6 +28,7 @@ help:
 	@echo "  make deploy REMOTE=user@IP         Build -> export .tar.gz -> copy -> docker load -> compose up --no-build"
 	@echo ""
 	@echo "Helpers:"
+	@echo "  make tiles-vn                      Extract self-hosted Vietnam PMTiles (~150MB) -> server/tiles/vietnam.pmtiles"
 	@echo "  make certs PUBLIC_IP=1.2.3.4       Generate Private Root CA + IP-SAN server certs"
 	@echo "  make apk                           Build Android debug APK"
 	@echo "  make apk-release                   Build Android release APK"
@@ -64,7 +65,7 @@ copy:
 		exit 1; \
 	fi
 	@echo "==> Preparing remote directory $(REMOTE):$(REMOTE_DIR)..."
-	ssh $(REMOTE) "mkdir -p $(REMOTE_DIR)/server/certs $(REMOTE_DIR)/dist"
+	ssh $(REMOTE) "mkdir -p $(REMOTE_DIR)/server/certs $(REMOTE_DIR)/server/tiles $(REMOTE_DIR)/dist"
 	@echo "==> Copying $(TAR_FILE), docker-compose.yml, migrations, scripts, .env.example..."
 	scp $(TAR_FILE) $(REMOTE):$(REMOTE_DIR)/$(DIST_DIR)/
 	scp docker-compose.yml $(REMOTE):$(REMOTE_DIR)/
@@ -91,6 +92,9 @@ deploy: docker-save copy
 		fi; \
 		docker compose up -d --no-build; \
 		docker compose ps"
+
+tiles-vn:
+	./server/scripts/download_vietnam_pmtiles.sh
 
 certs:
 	./server/scripts/gen_certs.sh $(PUBLIC_IP)

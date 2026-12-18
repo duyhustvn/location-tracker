@@ -1,5 +1,21 @@
 (() => {
   const LS_MAPS_KEY = "lt_google_maps_api_key";
+  const LS_MAP_ENGINE = "lt_map_engine";
+
+  function isWebGLAvailable() {
+    try {
+      const canvas = document.createElement("canvas");
+      const gl =
+        canvas.getContext("webgl2", { failIfMajorPerformanceCaveat: false }) ||
+        canvas.getContext("webgl", { failIfMajorPerformanceCaveat: false }) ||
+        canvas.getContext("experimental-webgl");
+      return Boolean(gl);
+    } catch {
+      return false;
+    }
+  }
+
+  const HAS_WEBGL = isWebGLAvailable();
 
   const state = {
     config: null,
@@ -7,20 +23,38 @@
     selectedDeviceId: null,
     points: [],
     stayPoints: [],
-    map: null,
-    mapsLoaded: false,
-    infoWindow: null,
-    polyline: null,
-    markers: [],
-    stayMarkers: [],
-    replayMarker: null,
+    mapEngine: localStorage.getItem(LS_MAP_ENGINE) || (HAS_WEBGL ? "selfhosted-light" : "leaflet-light"),
+
+    // MapLibre (Self-Hosted WebGL PMTiles)
+    mlMap: null,
+    mlReady: false,
+    mlPopup: null,
+    mlStayMarkers: [],
+    mlReplayMarker: null,
+    pmtilesRegistered: false,
+
+    // Leaflet + protomaps-leaflet (Self-Hosted 2D Canvas PMTiles — NO WebGL needed!)
+    lfMap: null,
+    lfBaseLayer: null,
+    lfTrackLayer: null,
+    lfReplayMarker: null,
+    lfPopup: null,
+
+    // Google Maps (Optional)
+    gMap: null,
+    gMapsLoaded: false,
+    gInfoWindow: null,
+    gPolyline: null,
+    gMarkers: [],
+    gStayMarkers: [],
+    gReplayMarker: null,
+
     replayTimer: null,
     replayIndex: 0,
     autoRefreshTimer: null,
     selectedRowIdx: -1,
   };
 
-  // DOM helpers
   const $ = (id) => document.getElementById(id);
 
   function setToast(msg) {
@@ -96,12 +130,381 @@
     $("login-overlay").classList.toggle("hidden", !show);
   }
 
-  function updateQuotaBadge(used, limit, provider) {
-    const prov = provider || state.config?.geocoder_provider || "";
-    $("quota-badge").textContent = `Geocode (${prov}): ${used ?? 0} / ${limit ?? 0}`;
+  function isLeafletMode() {
+    return state.mapEngine === "leaflet-light" || state.mapEngine === "leaflet-dark";
   }
 
-  // === Google Maps Loader ===
+  function isMapLibreMode() {
+    return state.mapEngine === "selfhosted-light" || state.mapEngine === "selfhosted-dark";
+  }
+
+  function updateBadges(used, limit, provider) {
+    const prov = provider || state.config?.geocoder_provider || "";
+    const sh = state.config?.geocoder_selfhosted ? " · Self-host" : "";
+    $("quota-badge").textContent = `Geocode (${prov}${sh}): ${used ?? 0} / ${limit ?? 0}`;
+
+    if (state.mapEngine === "google") {
+      $("map-badge").textContent = "Map: Google Maps";
+    } else if (isLeafletMode()) {
+      $("map-badge").textContent = state.config?.pmtiles_available
+        ? "Map: Self-hosted 2D PMTiles"
+        : "Map: OSM 2D";
+    } else if (state.config?.pmtiles_available) {
+      $("map-badge").textContent = "Map: Self-hosted WebGL PMTiles";
+    } else {
+      $("map-badge").textContent = "Map: OSM Raster";
+    }
+  }
+
+  // =========================================================================
+  // MAP ENGINE 1: SELF-HOSTED 2D CANVAS (LEAFLET + PROTOMAPS-LEAFLET — NO WEBGL!)
+  // =========================================================================
+  function ensureLeafletInitialized() {
+    $("map-libre").classList.add("hidden");
+    $("map-google").classList.add("hidden");
+    $("map-placeholder").classList.add("hidden");
+    $("map-leaflet").classList.remove("hidden");
+
+    const flavor = state.mapEngine === "leaflet-dark" ? "dark" : "light";
+
+    if (!state.lfMap) {
+      state.lfMap = window.L.map("map-leaflet", {
+        center: [21.028511, 105.854165],
+        zoom: 12,
+        preferCanvas: true,
+      });
+      state.lfMap.attributionControl.setPrefix(false);
+      state.lfTrackLayer = window.L.layerGroup().addTo(state.lfMap);
+      state.lfPopup = window.L.popup({ maxWidth: 300 });
+    }
+
+    if (state.lfBaseLayer) {
+      state.lfMap.removeLayer(state.lfBaseLayer);
+      state.lfBaseLayer = null;
+    }
+
+    const origin = window.location.origin;
+    if (state.config?.pmtiles_available && window.protomapsL) {
+      state.lfBaseLayer = window.protomapsL.leafletLayer({
+        url: `${origin}${state.config.pmtiles_url}`,
+        flavor,
+        lang: "vi",
+        attribution: '© <a href="https://openstreetmap.org/copyright" target="_blank">OpenStreetMap</a> contributors',
+      });
+    } else {
+      state.lfBaseLayer = window.L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 19,
+        attribution: "© OpenStreetMap contributors",
+      });
+    }
+    state.lfBaseLayer.addTo(state.lfMap);
+    setTimeout(() => state.lfMap && state.lfMap.invalidateSize(), 50);
+    renderMapTrack();
+  }
+
+  function clearLeafletOverlays() {
+    if (state.lfTrackLayer) state.lfTrackLayer.clearLayers();
+    if (state.lfReplayMarker && state.lfMap) {
+      state.lfMap.removeLayer(state.lfReplayMarker);
+      state.lfReplayMarker = null;
+    }
+    if (state.lfMap) state.lfMap.closePopup();
+  }
+
+  function renderLeafletTrack() {
+    if (!state.lfMap || !state.lfTrackLayer) return;
+    clearLeafletOverlays();
+    if (state.points.length === 0) return;
+
+    const latlngs = state.points.map((p) => [p.latitude, p.longitude]);
+
+    // Casing + Blue Polyline
+    window.L.polyline(latlngs, { color: "#1e3a8a", weight: 6, opacity: 0.35 }).addTo(state.lfTrackLayer);
+    window.L.polyline(latlngs, { color: "#3b82f6", weight: 3.5, opacity: 0.92 }).addTo(state.lfTrackLayer);
+
+    const showHistoryMarkers = $("chk-markers").checked;
+    const total = state.points.length;
+    const step = total > 600 ? Math.ceil(total / 600) : 1;
+
+    state.points.forEach((p, idx) => {
+      const isStart = idx === 0;
+      const isEnd = idx === total - 1;
+      if (!isStart && !isEnd && (!showHistoryMarkers || idx % step !== 0)) return;
+
+      const marker = window.L.circleMarker([p.latitude, p.longitude], {
+        radius: isEnd ? 8.5 : isStart ? 7.5 : 4.5,
+        fillColor: isEnd ? "#ef4444" : isStart ? "#10b981" : "#3b82f6",
+        color: "#ffffff",
+        weight: isEnd ? 2.5 : isStart ? 2 : 1.2,
+        fillOpacity: isEnd || isStart ? 1 : 0.85,
+      }).addTo(state.lfTrackLayer);
+
+      marker.on("click", () => focusPoint(idx));
+    });
+
+    if ($("chk-stays").checked) {
+      state.stayPoints.forEach((sp, i) => {
+        const mins = Math.round(sp.duration_seconds / 60);
+        const icon = window.L.divIcon({
+          className: "leaflet-div-icon-clean",
+          html: `<div class="ml-stay-pin" title="Điểm dừng ${mins} phút">P${i + 1}</div>`,
+          iconSize: [24, 24],
+          iconAnchor: [12, 12],
+        });
+        const m = window.L.marker([sp.latitude, sp.longitude], { icon, zIndexOffset: 200 }).addTo(state.lfTrackLayer);
+        m.on("click", () => {
+          const html = `
+            <div class="iw-box">
+              <div class="iw-title">Điểm dừng #${i + 1} (${mins} phút)</div>
+              <div>Từ: ${escapeHtml(fmtTime(sp.started_at))}</div>
+              <div>Đến: ${escapeHtml(fmtTime(sp.ended_at))}</div>
+              <div class="iw-addr">${escapeHtml(sp.address || "Chưa có địa chỉ — bấm điểm gốc để tra")}</div>
+              <div>Tọa độ: ${sp.latitude.toFixed(6)}, ${sp.longitude.toFixed(6)}</div>
+            </div>`;
+          state.lfPopup.setLatLng([sp.latitude, sp.longitude]).setContent(html).openOn(state.lfMap);
+        });
+      });
+    }
+
+    if (latlngs.length === 1) {
+      state.lfMap.setView(latlngs[0], 15);
+    } else {
+      state.lfMap.fitBounds(window.L.latLngBounds(latlngs), { padding: [48, 48], maxZoom: 16 });
+    }
+  }
+
+  // =========================================================================
+  // MAP ENGINE 2: SELF-HOSTED WEBGL (MAPLIBRE GL JS + PMTILES)
+  // =========================================================================
+  function buildMapLibreStyle(flavorName) {
+    const origin = window.location.origin;
+    if (state.config?.pmtiles_available && window.pmtiles && window.basemaps) {
+      const pmtilesUrl = `pmtiles://${origin}${state.config.pmtiles_url}`;
+      const spriteTheme = flavorName === "dark" ? "dark" : "light";
+      return {
+        version: 8,
+        glyphs: `${origin}/fonts/{fontstack}/{range}.pbf`,
+        sprite: `${origin}/sprites/v4/${spriteTheme}`,
+        sources: {
+          protomaps: {
+            type: "vector",
+            url: pmtilesUrl,
+            attribution: '© <a href="https://openstreetmap.org/copyright" target="_blank">OpenStreetMap</a> contributors',
+          },
+        },
+        layers: window.basemaps.layers(
+          "protomaps",
+          window.basemaps.namedFlavor(flavorName),
+          { lang: "vi" }
+        ),
+      };
+    }
+
+    return {
+      version: 8,
+      sources: {
+        osm: {
+          type: "raster",
+          tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+          tileSize: 256,
+          attribution: "© OpenStreetMap contributors",
+        },
+      },
+      layers: [{ id: "osm-tiles", type: "raster", source: "osm" }],
+    };
+  }
+
+  function ensureMapLibreInitialized() {
+    if (!HAS_WEBGL) {
+      // Automatically fall back to 2D Canvas Leaflet PMTiles when browser disables WebGL
+      const fallback = state.mapEngine === "selfhosted-dark" ? "leaflet-dark" : "leaflet-light";
+      state.mapEngine = fallback;
+      $("map-engine-select").value = fallback;
+      updateBadges(state.config?.daily_geocode_used, state.config?.daily_geocode_limit);
+      setToast("Trình duyệt đang tắt WebGL → tự động chuyển sang bản đồ Self-hosted 2D Canvas.");
+      ensureLeafletInitialized();
+      return;
+    }
+
+    $("map-leaflet").classList.add("hidden");
+    $("map-google").classList.add("hidden");
+    $("map-placeholder").classList.add("hidden");
+    $("map-libre").classList.remove("hidden");
+
+    const flavor = state.mapEngine === "selfhosted-dark" ? "dark" : "light";
+
+    if (!state.pmtilesRegistered && window.pmtiles && window.maplibregl) {
+      const protocol = new window.pmtiles.Protocol();
+      window.maplibregl.addProtocol("pmtiles", protocol.tile);
+      state.pmtilesRegistered = true;
+    }
+
+    if (state.mlMap) {
+      state.mlReady = false;
+      state.mlMap.setStyle(buildMapLibreStyle(flavor));
+      state.mlMap.once("style.load", () => {
+        ensureMapLibreTrackLayers();
+        state.mlReady = true;
+        renderMapTrack();
+      });
+      state.mlMap.resize();
+      return;
+    }
+
+    try {
+      state.mlMap = new window.maplibregl.Map({
+        container: "map-libre",
+        style: buildMapLibreStyle(flavor),
+        center: [105.854165, 21.028511],
+        zoom: 12,
+        attributionControl: true,
+      });
+      state.mlMap.addControl(new window.maplibregl.NavigationControl(), "top-right");
+      state.mlPopup = new window.maplibregl.Popup({ closeOnClick: true, maxWidth: "300px" });
+
+      state.mlMap.on("load", () => {
+        ensureMapLibreTrackLayers();
+        state.mlReady = true;
+        if (state.points.length > 0) renderMapTrack();
+      });
+    } catch {
+      const fallback = state.mapEngine === "selfhosted-dark" ? "leaflet-dark" : "leaflet-light";
+      state.mapEngine = fallback;
+      $("map-engine-select").value = fallback;
+      updateBadges(state.config?.daily_geocode_used, state.config?.daily_geocode_limit);
+      setToast("WebGL không khả dụng → tự động chuyển sang bản đồ Self-hosted 2D Canvas.");
+      ensureLeafletInitialized();
+    }
+  }
+
+  function ensureMapLibreTrackLayers() {
+    const map = state.mlMap;
+    if (!map) return;
+
+    if (!map.getSource("track-line")) {
+      map.addSource("track-line", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+    }
+    if (!map.getSource("track-points")) {
+      map.addSource("track-points", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+    }
+
+    if (!map.getLayer("track-line-casing")) {
+      map.addLayer({
+        id: "track-line-casing",
+        type: "line",
+        source: "track-line",
+        layout: { "line-join": "round", "line-cap": "round" },
+        paint: { "line-color": "#1e3a8a", "line-width": 6, "line-opacity": 0.45 },
+      });
+    }
+    if (!map.getLayer("track-line-layer")) {
+      map.addLayer({
+        id: "track-line-layer",
+        type: "line",
+        source: "track-line",
+        layout: { "line-join": "round", "line-cap": "round" },
+        paint: { "line-color": "#3b82f6", "line-width": 3.5, "line-opacity": 0.92 },
+      });
+    }
+    if (!map.getLayer("track-points-layer")) {
+      map.addLayer({
+        id: "track-points-layer",
+        type: "circle",
+        source: "track-points",
+        paint: {
+          "circle-radius": ["match", ["get", "role"], "end", 8.5, "start", 7.5, 4.5],
+          "circle-color": ["match", ["get", "role"], "end", "#ef4444", "start", "#10b981", "#3b82f6"],
+          "circle-stroke-color": "#ffffff",
+          "circle-stroke-width": ["match", ["get", "role"], "end", 2.5, "start", 2, 1.2],
+        },
+      });
+      map.on("mouseenter", "track-points-layer", () => { map.getCanvas().style.cursor = "pointer"; });
+      map.on("mouseleave", "track-points-layer", () => { map.getCanvas().style.cursor = ""; });
+      map.on("click", "track-points-layer", (e) => {
+        const feat = e.features && e.features[0];
+        if (feat) focusPoint(Number(feat.properties.idx));
+      });
+    }
+  }
+
+  function clearMapLibreOverlays() {
+    if (state.mlMap && state.mlReady) {
+      const lineSrc = state.mlMap.getSource("track-line");
+      if (lineSrc) lineSrc.setData({ type: "FeatureCollection", features: [] });
+      const ptSrc = state.mlMap.getSource("track-points");
+      if (ptSrc) ptSrc.setData({ type: "FeatureCollection", features: [] });
+    }
+    state.mlStayMarkers.forEach((m) => m.remove());
+    state.mlStayMarkers = [];
+    if (state.mlReplayMarker) { state.mlReplayMarker.remove(); state.mlReplayMarker = null; }
+    if (state.mlPopup) state.mlPopup.remove();
+  }
+
+  function renderMapLibreTrack() {
+    if (!state.mlMap || !state.mlReady) return;
+    clearMapLibreOverlays();
+    if (state.points.length === 0) return;
+
+    const coords = state.points.map((p) => [p.longitude, p.latitude]);
+    const lineSrc = state.mlMap.getSource("track-line");
+    if (lineSrc) lineSrc.setData({ type: "Feature", geometry: { type: "LineString", coordinates: coords } });
+
+    const showHistoryMarkers = $("chk-markers").checked;
+    const total = state.points.length;
+    const step = total > 800 ? Math.ceil(total / 800) : 1;
+
+    const pointFeatures = [];
+    state.points.forEach((p, idx) => {
+      const isStart = idx === 0;
+      const isEnd = idx === total - 1;
+      if (!isStart && !isEnd && (!showHistoryMarkers || idx % step !== 0)) return;
+      pointFeatures.push({
+        type: "Feature",
+        geometry: { type: "Point", coordinates: [p.longitude, p.latitude] },
+        properties: { idx, role: isEnd ? "end" : isStart ? "start" : "mid" },
+      });
+    });
+
+    const ptSrc = state.mlMap.getSource("track-points");
+    if (ptSrc) ptSrc.setData({ type: "FeatureCollection", features: pointFeatures });
+
+    if ($("chk-stays").checked) {
+      state.stayPoints.forEach((sp, i) => {
+        const mins = Math.round(sp.duration_seconds / 60);
+        const el = document.createElement("div");
+        el.className = "ml-stay-pin";
+        el.textContent = `P${i + 1}`;
+        el.title = `Điểm dừng ${mins} phút`;
+        el.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const html = `
+            <div class="iw-box">
+              <div class="iw-title">Điểm dừng #${i + 1} (${mins} phút)</div>
+              <div>Từ: ${escapeHtml(fmtTime(sp.started_at))}</div>
+              <div>Đến: ${escapeHtml(fmtTime(sp.ended_at))}</div>
+              <div class="iw-addr">${escapeHtml(sp.address || "Chưa có địa chỉ — bấm điểm gốc để tra")}</div>
+              <div>Tọa độ: ${sp.latitude.toFixed(6)}, ${sp.longitude.toFixed(6)}</div>
+            </div>`;
+          state.mlPopup.setLngLat([sp.longitude, sp.latitude]).setHTML(html).addTo(state.mlMap);
+        });
+        state.mlStayMarkers.push(
+          new window.maplibregl.Marker({ element: el }).setLngLat([sp.longitude, sp.latitude]).addTo(state.mlMap)
+        );
+      });
+    }
+
+    if (coords.length === 1) {
+      state.mlMap.flyTo({ center: coords[0], zoom: 15, duration: 400 });
+    } else {
+      const bounds = new window.maplibregl.LngLatBounds();
+      coords.forEach((c) => bounds.extend(c));
+      state.mlMap.fitBounds(bounds, { padding: 54, maxZoom: 16, duration: 450 });
+    }
+  }
+
+  // =========================================================================
+  // MAP ENGINE 3: GOOGLE MAPS (OPTIONAL)
+  // =========================================================================
   function getEffectiveMapsKey() {
     const serverKey = state.config?.google_maps_api_key || "";
     const localKey = localStorage.getItem(LS_MAPS_KEY) || "";
@@ -109,6 +512,10 @@
   }
 
   function ensureGoogleMapsLoaded() {
+    $("map-libre").classList.add("hidden");
+    $("map-leaflet").classList.add("hidden");
+    $("map-google").classList.remove("hidden");
+
     const key = getEffectiveMapsKey();
     if (!key) {
       $("map-placeholder").classList.remove("hidden");
@@ -116,17 +523,20 @@
     }
     $("map-placeholder").classList.add("hidden");
 
-    if (state.mapsLoaded && state.map) return;
+    if (state.gMapsLoaded && state.gMap) {
+      renderMapTrack();
+      return;
+    }
 
     if (window.google && window.google.maps) {
-      initMap();
+      initGoogleMap();
       return;
     }
 
     const existing = document.getElementById("gmaps-script");
     if (existing) existing.remove();
 
-    window.__onGoogleMapsReady = () => initMap();
+    window.__onGoogleMapsReady = () => initGoogleMap();
     const script = document.createElement("script");
     script.id = "gmaps-script";
     script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(key)}&callback=__onGoogleMapsReady&loading=async`;
@@ -139,23 +549,192 @@
     document.head.appendChild(script);
   }
 
-  function initMap() {
-    if (state.map) return;
-    state.mapsLoaded = true;
-    state.map = new google.maps.Map($("map"), {
-      center: { lat: 21.028511, lng: 105.854165 }, // Default Hanoi, VN
+  function initGoogleMap() {
+    if (state.gMap) return;
+    state.gMapsLoaded = true;
+    state.gMap = new google.maps.Map($("map-google"), {
+      center: { lat: 21.028511, lng: 105.854165 },
       zoom: 12,
       mapTypeControl: true,
       streetViewControl: false,
       fullscreenControl: true,
     });
-    state.infoWindow = new google.maps.InfoWindow();
-    if (state.points.length > 0) {
-      renderMapTrack();
+    state.gInfoWindow = new google.maps.InfoWindow();
+    if (state.points.length > 0) renderMapTrack();
+  }
+
+  function clearGoogleOverlays() {
+    if (state.gPolyline) { state.gPolyline.setMap(null); state.gPolyline = null; }
+    state.gMarkers.forEach((m) => m.setMap(null));
+    state.gMarkers = [];
+    state.gStayMarkers.forEach((m) => m.setMap(null));
+    state.gStayMarkers = [];
+    if (state.gReplayMarker) { state.gReplayMarker.setMap(null); state.gReplayMarker = null; }
+  }
+
+  function renderGoogleTrack() {
+    if (!state.gMap || !window.google?.maps) return;
+    clearGoogleOverlays();
+    if (state.points.length === 0) return;
+
+    const bounds = new google.maps.LatLngBounds();
+    const path = state.points.map((p) => {
+      const pos = { lat: p.latitude, lng: p.longitude };
+      bounds.extend(pos);
+      return pos;
+    });
+
+    state.gPolyline = new google.maps.Polyline({
+      path,
+      geodesic: true,
+      strokeColor: "#3b82f6",
+      strokeOpacity: 0.9,
+      strokeWeight: 4,
+      map: state.gMap,
+    });
+
+    const showHistoryMarkers = $("chk-markers").checked;
+    const total = state.points.length;
+    const step = total > 400 ? Math.ceil(total / 400) : 1;
+
+    state.points.forEach((p, idx) => {
+      const isStart = idx === 0;
+      const isEnd = idx === total - 1;
+      if (!isStart && !isEnd && (!showHistoryMarkers || idx % step !== 0)) return;
+      const icon = isStart
+        ? { path: google.maps.SymbolPath.CIRCLE, scale: 8, fillColor: "#10b981", fillOpacity: 1, strokeColor: "#fff", strokeWeight: 2 }
+        : isEnd
+        ? { path: google.maps.SymbolPath.CIRCLE, scale: 9, fillColor: "#ef4444", fillOpacity: 1, strokeColor: "#fff", strokeWeight: 2 }
+        : { path: google.maps.SymbolPath.CIRCLE, scale: 4.5, fillColor: "#3b82f6", fillOpacity: 0.85, strokeColor: "#fff", strokeWeight: 1 };
+
+      const marker = new google.maps.Marker({
+        position: { lat: p.latitude, lng: p.longitude },
+        map: state.gMap,
+        icon,
+        zIndex: isEnd ? 30 : isStart ? 25 : 10,
+      });
+      marker.addListener("click", () => focusPoint(idx, marker));
+      state.gMarkers.push(marker);
+    });
+
+    if ($("chk-stays").checked) {
+      state.stayPoints.forEach((sp, i) => {
+        const mins = Math.round(sp.duration_seconds / 60);
+        const m = new google.maps.Marker({
+          position: { lat: sp.latitude, lng: sp.longitude },
+          map: state.gMap,
+          zIndex: 20,
+          label: { text: `P${i + 1}`, color: "#fff", fontSize: "10px", fontWeight: "700" },
+          icon: { path: google.maps.SymbolPath.CIRCLE, scale: 11, fillColor: "#f59e0b", fillOpacity: 0.95, strokeColor: "#fff", strokeWeight: 2 },
+        });
+        m.addListener("click", () => {
+          state.gInfoWindow.setContent(`
+            <div class="iw-box">
+              <div class="iw-title">Điểm dừng #${i + 1} (${mins} phút)</div>
+              <div>Từ: ${escapeHtml(fmtTime(sp.started_at))}</div>
+              <div>Đến: ${escapeHtml(fmtTime(sp.ended_at))}</div>
+              <div class="iw-addr">${escapeHtml(sp.address || "Chưa có địa chỉ — bấm điểm gốc để tra")}</div>
+              <div>Tọa độ: ${sp.latitude.toFixed(6)}, ${sp.longitude.toFixed(6)}</div>
+            </div>`);
+          state.gInfoWindow.open(state.gMap, m);
+        });
+        state.gStayMarkers.push(m);
+      });
+    }
+
+    state.gMap.fitBounds(bounds, 48);
+  }
+
+  // =========================================================================
+  // UNIFIED MAP DISPATCH
+  // =========================================================================
+  function activateMapEngine() {
+    $("map-engine-select").value = state.mapEngine;
+    updateBadges(state.config?.daily_geocode_used, state.config?.daily_geocode_limit);
+    try {
+      if (state.mapEngine === "google") {
+        ensureGoogleMapsLoaded();
+      } else if (isLeafletMode()) {
+        ensureLeafletInitialized();
+      } else {
+        ensureMapLibreInitialized();
+      }
+    } catch (err) {
+      setToast(`Lỗi khởi tạo bản đồ: ${err.message || err}`);
     }
   }
 
-  // === Devices ===
+  function renderMapTrack() {
+    if (state.mapEngine === "google") renderGoogleTrack();
+    else if (isLeafletMode()) renderLeafletTrack();
+    else renderMapLibreTrack();
+  }
+
+  function buildInfoWindowHtml(p, idx, loadingAddr = false) {
+    const addrHtml = p.address
+      ? escapeHtml(p.address)
+      : loadingAddr
+      ? "<em>Đang tra địa chỉ (Lazy Geocode)...</em>"
+      : "<em>Chưa có địa chỉ trong cache</em>";
+    const speedKmh = ((p.speed || 0) * 3.6).toFixed(1);
+    const bat = p.battery_level != null && p.battery_level >= 0 ? `${p.battery_level}%` : "—";
+    return `
+      <div class="iw-box">
+        <div class="iw-title">Điểm #${idx + 1} — ${escapeHtml(fmtTime(p.recorded_at))}</div>
+        <div class="iw-addr">📍 ${addrHtml}</div>
+        <div>Tọa độ: <strong>${p.latitude.toFixed(6)}, ${p.longitude.toFixed(6)}</strong></div>
+        <div>Geohash-8: <code>${escapeHtml(p.geohash)}</code></div>
+        <div>Tốc độ: ${speedKmh} km/h · Chính xác: ${(p.accuracy || 0).toFixed(1)}m · Pin: ${bat}</div>
+      </div>
+    `;
+  }
+
+  async function focusPoint(idx, anchorGoogleMarker = null) {
+    const p = state.points[idx];
+    if (!p) return;
+
+    state.selectedRowIdx = idx;
+    highlightSelectedRow();
+
+    const needFetch = !p.address;
+
+    if (state.mapEngine === "google") {
+      if (state.gMap && state.gInfoWindow) {
+        const pos = { lat: p.latitude, lng: p.longitude };
+        state.gMap.panTo(pos);
+        if (state.gMap.getZoom() < 15) state.gMap.setZoom(16);
+        state.gInfoWindow.setContent(buildInfoWindowHtml(p, idx, needFetch));
+        if (anchorGoogleMarker) state.gInfoWindow.open(state.gMap, anchorGoogleMarker);
+        else { state.gInfoWindow.setPosition(pos); state.gInfoWindow.open(state.gMap); }
+      }
+    } else if (isLeafletMode()) {
+      if (state.lfMap && state.lfPopup) {
+        const ll = [p.latitude, p.longitude];
+        state.lfMap.setView(ll, Math.max(state.lfMap.getZoom(), 15), { animate: true });
+        state.lfPopup.setLatLng(ll).setContent(buildInfoWindowHtml(p, idx, needFetch)).openOn(state.lfMap);
+      }
+    } else if (state.mlMap && state.mlPopup) {
+      const lngLat = [p.longitude, p.latitude];
+      state.mlMap.easeTo({ center: lngLat, zoom: Math.max(state.mlMap.getZoom(), 15), duration: 300 });
+      state.mlPopup.setLngLat(lngLat).setHTML(buildInfoWindowHtml(p, idx, needFetch)).addTo(state.mlMap);
+    }
+
+    if (needFetch) {
+      await resolveGeocodeBatch([{ latitude: p.latitude, longitude: p.longitude, geohash: p.geohash }]);
+      const updatedHtml = buildInfoWindowHtml(state.points[idx], idx, false);
+      if (state.mapEngine === "google" && state.gInfoWindow) {
+        state.gInfoWindow.setContent(updatedHtml);
+      } else if (isLeafletMode() && state.lfPopup) {
+        state.lfPopup.setContent(updatedHtml);
+      } else if (state.mlPopup && state.mlPopup.isOpen()) {
+        state.mlPopup.setHTML(updatedHtml);
+      }
+    }
+  }
+
+  // =========================================================================
+  // DEVICES, HISTORY, LAZY GEOCODE, TABLE & REPLAY
+  // =========================================================================
   async function loadDevices() {
     try {
       const q = $("device-search").value.trim();
@@ -165,9 +744,7 @@
       state.devices = data.devices || [];
       renderDeviceList();
     } catch (err) {
-      if (err.message !== "Unauthorized") {
-        setToast(`Lỗi tải thiết bị: ${err.message}`);
-      }
+      if (err.message !== "Unauthorized") setToast(`Lỗi tải thiết bị: ${err.message}`);
     }
   }
 
@@ -196,16 +773,13 @@
               <span class="device-name">${title}</span>
               <span class="device-id">${escapeHtml(d.id)}</span>
             </div>
-            <div class="device-meta">
-              <span>🕒 ${escapeHtml(fmtTime(d.last_seen_at))}</span>
-            </div>
+            <div class="device-meta"><span>🕒 ${escapeHtml(fmtTime(d.last_seen_at))}</span></div>
             <div class="device-meta">
               <span>📍 ${escapeHtml(coords)}</span>
               ${speed ? `<span>${speed}</span>` : ""}
               ${battery ? `<span>${battery}</span>` : ""}
             </div>
-          </div>
-        `;
+          </div>`;
       })
       .join("");
 
@@ -218,17 +792,13 @@
     });
   }
 
-  // === History & Map Rendering ===
   async function loadHistory() {
     if (!state.selectedDeviceId) return;
     stopReplay();
 
     const fromVal = $("filter-from").value;
     const toVal = $("filter-to").value;
-    const params = new URLSearchParams({
-      device_id: state.selectedDeviceId,
-      limit: "5000",
-    });
+    const params = new URLSearchParams({ device_id: state.selectedDeviceId, limit: "5000" });
     if (fromVal) params.set("from", new Date(fromVal).toISOString());
     if (toVal) params.set("to", new Date(toVal).toISOString());
 
@@ -237,7 +807,11 @@
       const data = await apiFetch(`/api/v1/locations?${params.toString()}`);
       state.points = data.points || [];
       state.stayPoints = data.stay_points || [];
-      updateQuotaBadge(data.daily_geocode_used, data.daily_geocode_limit);
+      if (state.config) {
+        state.config.daily_geocode_used = data.daily_geocode_used;
+        state.config.daily_geocode_limit = data.daily_geocode_limit;
+      }
+      updateBadges(data.daily_geocode_used, data.daily_geocode_limit);
 
       renderSummary();
       renderHistoryTable();
@@ -246,13 +820,9 @@
 
       $("btn-resolve-all").disabled = state.points.length === 0;
       setToast(`Đã tải ${state.points.length} điểm lịch sử.`);
-
-      // Smart automatic Lazy Geocode for key points only (start, end, stay points)
       autoResolveKeyPoints();
     } catch (err) {
-      if (err.message !== "Unauthorized") {
-        setToast(`Lỗi tải lịch sử: ${err.message}`);
-      }
+      if (err.message !== "Unauthorized") setToast(`Lỗi tải lịch sử: ${err.message}`);
     }
   }
 
@@ -280,193 +850,6 @@
     $("sum-stays").textContent = String(state.stayPoints.length);
   }
 
-  function clearMapOverlays() {
-    if (state.polyline) {
-      state.polyline.setMap(null);
-      state.polyline = null;
-    }
-    state.markers.forEach((m) => m.setMap(null));
-    state.markers = [];
-    state.stayMarkers.forEach((m) => m.setMap(null));
-    state.stayMarkers = [];
-    if (state.replayMarker) {
-      state.replayMarker.setMap(null);
-      state.replayMarker = null;
-    }
-  }
-
-  function renderMapTrack() {
-    if (!state.map || !window.google?.maps) return;
-    clearMapOverlays();
-
-    if (state.points.length === 0) return;
-
-    const bounds = new google.maps.LatLngBounds();
-    const path = state.points.map((p) => {
-      const pos = { lat: p.latitude, lng: p.longitude };
-      bounds.extend(pos);
-      return pos;
-    });
-
-    // Route Polyline with directional arrows
-    state.polyline = new google.maps.Polyline({
-      path,
-      geodesic: true,
-      strokeColor: "#3b82f6",
-      strokeOpacity: 0.9,
-      strokeWeight: 4,
-      icons: [
-        {
-          icon: {
-            path: google.maps.SymbolPath.FORWARD_CLOSED_ARROW,
-            scale: 2.6,
-            strokeColor: "#93c5fd",
-            fillColor: "#1d4ed8",
-            fillOpacity: 1,
-          },
-          offset: "0",
-          repeat: "90px",
-        },
-      ],
-      map: state.map,
-    });
-
-    const showHistoryMarkers = $("chk-markers").checked;
-    const total = state.points.length;
-    // Cap rendered intermediate markers at ~400 for smooth 60fps map interaction
-    const step = total > 400 ? Math.ceil(total / 400) : 1;
-
-    state.points.forEach((p, idx) => {
-      const isStart = idx === 0;
-      const isEnd = idx === total - 1;
-      if (!isStart && !isEnd && (!showHistoryMarkers || idx % step !== 0)) return;
-
-      const icon = isStart
-        ? {
-            path: google.maps.SymbolPath.CIRCLE,
-            scale: 8,
-            fillColor: "#10b981",
-            fillOpacity: 1,
-            strokeColor: "#ffffff",
-            strokeWeight: 2,
-          }
-        : isEnd
-        ? {
-            path: google.maps.SymbolPath.CIRCLE,
-            scale: 9,
-            fillColor: "#ef4444",
-            fillOpacity: 1,
-            strokeColor: "#ffffff",
-            strokeWeight: 2,
-          }
-        : {
-            path: google.maps.SymbolPath.CIRCLE,
-            scale: 4.5,
-            fillColor: "#3b82f6",
-            fillOpacity: 0.85,
-            strokeColor: "#ffffff",
-            strokeWeight: 1,
-          };
-
-      const marker = new google.maps.Marker({
-        position: { lat: p.latitude, lng: p.longitude },
-        map: state.map,
-        icon,
-        zIndex: isEnd ? 30 : isStart ? 25 : 10,
-        title: isStart ? "Điểm bắt đầu" : isEnd ? "Điểm mới nhất" : `Điểm #${idx + 1}`,
-      });
-
-      marker.addListener("click", () => focusPoint(idx, marker));
-      state.markers.push(marker);
-    });
-
-    // Stay Point Markers
-    if ($("chk-stays").checked) {
-      state.stayPoints.forEach((sp, i) => {
-        const mins = Math.round(sp.duration_seconds / 60);
-        const m = new google.maps.Marker({
-          position: { lat: sp.latitude, lng: sp.longitude },
-          map: state.map,
-          zIndex: 20,
-          label: { text: `P${i + 1}`, color: "#ffffff", fontSize: "10px", fontWeight: "700" },
-          icon: {
-            path: google.maps.SymbolPath.CIRCLE,
-            scale: 11,
-            fillColor: "#f59e0b",
-            fillOpacity: 0.95,
-            strokeColor: "#ffffff",
-            strokeWeight: 2,
-          },
-          title: `Điểm dừng ${mins} phút`,
-        });
-        m.addListener("click", () => {
-          const content = `
-            <div class="iw-box">
-              <div class="iw-title">Điểm dừng #${i + 1} (${mins} phút)</div>
-              <div>Từ: ${escapeHtml(fmtTime(sp.started_at))}</div>
-              <div>Đến: ${escapeHtml(fmtTime(sp.ended_at))}</div>
-              <div class="iw-addr">${escapeHtml(sp.address || "Chưa có địa chỉ — bấm điểm gốc để tra")}</div>
-              <div>Tọa độ: ${sp.latitude.toFixed(6)}, ${sp.longitude.toFixed(6)}</div>
-            </div>`;
-          state.infoWindow.setContent(content);
-          state.infoWindow.open(state.map, m);
-        });
-        state.stayMarkers.push(m);
-      });
-    }
-
-    state.map.fitBounds(bounds, 48);
-  }
-
-  function buildInfoWindowHtml(p, idx, loadingAddr = false) {
-    const addrHtml = p.address
-      ? escapeHtml(p.address)
-      : loadingAddr
-      ? "<em>Đang tra địa chỉ (Lazy Geocode)...</em>"
-      : "<em>Chưa có địa chỉ trong cache</em>";
-    const speedKmh = ((p.speed || 0) * 3.6).toFixed(1);
-    const bat = p.battery_level != null && p.battery_level >= 0 ? `${p.battery_level}%` : "—";
-    return `
-      <div class="iw-box">
-        <div class="iw-title">Điểm #${idx + 1} — ${escapeHtml(fmtTime(p.recorded_at))}</div>
-        <div class="iw-addr">📍 ${addrHtml}</div>
-        <div>Tọa độ: <strong>${p.latitude.toFixed(6)}, ${p.longitude.toFixed(6)}</strong></div>
-        <div>Geohash-8: <code>${escapeHtml(p.geohash)}</code></div>
-        <div>Tốc độ: ${speedKmh} km/h · Chính xác: ${(p.accuracy || 0).toFixed(1)}m · Pin: ${bat}</div>
-      </div>
-    `;
-  }
-
-  async function focusPoint(idx, anchorMarker = null) {
-    const p = state.points[idx];
-    if (!p) return;
-
-    state.selectedRowIdx = idx;
-    highlightSelectedRow();
-
-    if (state.map && state.infoWindow) {
-      const pos = { lat: p.latitude, lng: p.longitude };
-      state.map.panTo(pos);
-      if (state.map.getZoom() < 15) state.map.setZoom(16);
-
-      const needFetch = !p.address;
-      state.infoWindow.setContent(buildInfoWindowHtml(p, idx, needFetch));
-      if (anchorMarker) {
-        state.infoWindow.open(state.map, anchorMarker);
-      } else {
-        state.infoWindow.setPosition(pos);
-        state.infoWindow.open(state.map);
-      }
-
-      // Lazy On-Demand Geocode on click if uncached
-      if (needFetch) {
-        await resolveGeocodeBatch([{ latitude: p.latitude, longitude: p.longitude, geohash: p.geohash }]);
-        state.infoWindow.setContent(buildInfoWindowHtml(state.points[idx], idx, false));
-      }
-    }
-  }
-
-  // === Lazy Reverse Geocoding ===
   async function autoResolveKeyPoints() {
     if (state.points.length === 0) return;
     const candidates = [];
@@ -474,17 +857,11 @@
     const last = state.points[state.points.length - 1];
     if (!first.address) candidates.push(first);
     if (!last.address) candidates.push(last);
-    state.stayPoints.forEach((sp) => {
-      if (!sp.address) candidates.push(sp);
-    });
+    state.stayPoints.forEach((sp) => { if (!sp.address) candidates.push(sp); });
     if (candidates.length === 0) return;
 
     await resolveGeocodeBatch(
-      candidates.slice(0, 15).map((c) => ({
-        latitude: c.latitude,
-        longitude: c.longitude,
-        geohash: c.geohash,
-      }))
+      candidates.slice(0, 15).map((c) => ({ latitude: c.latitude, longitude: c.longitude, geohash: c.geohash }))
     );
   }
 
@@ -518,7 +895,11 @@
         method: "POST",
         body: JSON.stringify({ points }),
       });
-      updateQuotaBadge(data.daily_geocode_used, data.daily_geocode_limit, data.provider);
+      if (state.config) {
+        state.config.daily_geocode_used = data.daily_geocode_used;
+        state.config.daily_geocode_limit = data.daily_geocode_limit;
+      }
+      updateBadges(data.daily_geocode_used, data.daily_geocode_limit, data.provider);
 
       const addrByGh = new Map();
       let cacheHits = 0;
@@ -532,25 +913,17 @@
         else apiCalls++;
       }
 
-      state.points.forEach((p) => {
-        if (addrByGh.has(p.geohash)) p.address = addrByGh.get(p.geohash);
-      });
-      state.stayPoints.forEach((sp) => {
-        if (addrByGh.has(sp.geohash)) sp.address = addrByGh.get(sp.geohash);
-      });
+      state.points.forEach((p) => { if (addrByGh.has(p.geohash)) p.address = addrByGh.get(p.geohash); });
+      state.stayPoints.forEach((sp) => { if (addrByGh.has(sp.geohash)) sp.address = addrByGh.get(sp.geohash); });
 
       renderHistoryTable();
-      if (quotaHit) {
-        setToast(`Đã chạm trần Geocode ngày (${data.daily_geocode_used}/${data.daily_geocode_limit}).`);
-      } else {
-        setToast(`Geocode xong: ${cacheHits} cache hit, ${apiCalls} API call.`);
-      }
+      if (quotaHit) setToast(`Đã chạm trần Geocode ngày (${data.daily_geocode_used}/${data.daily_geocode_limit}).`);
+      else setToast(`Geocode xong: ${cacheHits} cache hit, ${apiCalls} API call.`);
     } catch (err) {
       setToast(`Lỗi tra địa chỉ: ${err.message}`);
     }
   }
 
-  // === Table ===
   function renderHistoryTable() {
     const tbody = $("history-tbody");
     $("table-count").textContent = String(state.points.length);
@@ -560,7 +933,6 @@
       return;
     }
 
-    // Show newest first in table for quick inspection, preserving original index
     const rowsHtml = [];
     for (let i = state.points.length - 1; i >= 0; i--) {
       const p = state.points[i];
@@ -581,8 +953,7 @@
           <td>${speed}</td>
           <td>${acc}</td>
           <td>${bat}</td>
-        </tr>
-      `);
+        </tr>`);
     }
 
     tbody.innerHTML = rowsHtml.join("");
@@ -592,20 +963,14 @@
   }
 
   function highlightSelectedRow() {
-    $("history-tbody")
-      .querySelectorAll("tr[data-idx]")
-      .forEach((tr) => {
-        tr.classList.toggle("selected", Number(tr.dataset.idx) === state.selectedRowIdx);
-      });
+    $("history-tbody").querySelectorAll("tr[data-idx]").forEach((tr) => {
+      tr.classList.toggle("selected", Number(tr.dataset.idx) === state.selectedRowIdx);
+    });
   }
 
-  // === Timeline Replay ===
   function setupReplayControls() {
     const bar = $("replay-bar");
-    if (state.points.length < 2) {
-      bar.classList.add("hidden");
-      return;
-    }
+    if (state.points.length < 2) { bar.classList.add("hidden"); return; }
     bar.classList.remove("hidden");
     const slider = $("replay-slider");
     slider.max = String(state.points.length - 1);
@@ -627,42 +992,51 @@
     updateReplayLabel();
 
     const p = state.points[idx];
-    if (!p || !state.map || !window.google?.maps) return;
-    const pos = { lat: p.latitude, lng: p.longitude };
-    if (!state.replayMarker) {
-      state.replayMarker = new google.maps.Marker({
-        position: pos,
-        map: state.map,
-        zIndex: 50,
-        icon: {
-          path: google.maps.SymbolPath.CIRCLE,
-          scale: 10,
-          fillColor: "#a855f7",
-          fillOpacity: 1,
-          strokeColor: "#ffffff",
-          strokeWeight: 3,
-        },
-        title: "Vị trí phát lại",
-      });
-    } else {
-      state.replayMarker.setPosition(pos);
+    if (!p) return;
+
+    if (state.mapEngine === "google") {
+      if (!state.gMap || !window.google?.maps) return;
+      const pos = { lat: p.latitude, lng: p.longitude };
+      if (!state.gReplayMarker) {
+        state.gReplayMarker = new google.maps.Marker({
+          position: pos,
+          map: state.gMap,
+          zIndex: 50,
+          icon: { path: google.maps.SymbolPath.CIRCLE, scale: 10, fillColor: "#a855f7", fillOpacity: 1, strokeColor: "#fff", strokeWeight: 3 },
+        });
+      } else state.gReplayMarker.setPosition(pos);
+      state.gMap.panTo(pos);
+    } else if (isLeafletMode()) {
+      if (!state.lfMap) return;
+      const ll = [p.latitude, p.longitude];
+      if (!state.lfReplayMarker) {
+        const icon = window.L.divIcon({
+          className: "leaflet-div-icon-clean",
+          html: `<div class="ml-replay-pin"></div>`,
+          iconSize: [20, 20],
+          iconAnchor: [10, 10],
+        });
+        state.lfReplayMarker = window.L.marker(ll, { icon, zIndexOffset: 500 }).addTo(state.lfMap);
+      } else state.lfReplayMarker.setLatLng(ll);
+      state.lfMap.panTo(ll, { animate: true, duration: 0.15 });
+    } else if (state.mlMap) {
+      const lngLat = [p.longitude, p.latitude];
+      if (!state.mlReplayMarker) {
+        const el = document.createElement("div");
+        el.className = "ml-replay-pin";
+        state.mlReplayMarker = new window.maplibregl.Marker({ element: el }).setLngLat(lngLat).addTo(state.mlMap);
+      } else state.mlReplayMarker.setLngLat(lngLat);
+      state.mlMap.panTo(lngLat, { duration: 150 });
     }
-    state.map.panTo(pos);
   }
 
   function stopReplay() {
-    if (state.replayTimer) {
-      clearInterval(state.replayTimer);
-      state.replayTimer = null;
-    }
+    if (state.replayTimer) { clearInterval(state.replayTimer); state.replayTimer = null; }
     $("btn-replay-toggle").textContent = "▶ Phát lại";
   }
 
   function toggleReplay() {
-    if (state.replayTimer) {
-      stopReplay();
-      return;
-    }
+    if (state.replayTimer) { stopReplay(); return; }
     if (state.points.length < 2) return;
     if (state.replayIndex >= state.points.length - 1) state.replayIndex = 0;
 
@@ -670,21 +1044,20 @@
     const intervalMs = Number($("replay-speed").value) || 180;
     moveReplayMarker(state.replayIndex);
     state.replayTimer = setInterval(() => {
-      if (state.replayIndex >= state.points.length - 1) {
-        stopReplay();
-        return;
-      }
+      if (state.replayIndex >= state.points.length - 1) { stopReplay(); return; }
       moveReplayMarker(state.replayIndex + 1);
     }, intervalMs);
   }
 
-  // === Bootstrap & Events ===
+  // =========================================================================
+  // BOOTSTRAP & EVENTS
+  // =========================================================================
   async function bootstrap() {
     applyPresetHours(24);
     try {
       const resp = await fetch("/api/v1/admin/config", { credentials: "same-origin" });
       state.config = await resp.json();
-      updateQuotaBadge(
+      updateBadges(
         state.config.daily_geocode_used,
         state.config.daily_geocode_limit,
         state.config.geocoder_provider
@@ -700,11 +1073,14 @@
       }
 
       showLogin(false);
-      ensureGoogleMapsLoaded();
-      await loadDevices();
     } catch (err) {
       setToast(`Không kết nối được server: ${err.message}`);
+      return;
     }
+
+    // Load devices & init map independently so a map issue never blocks data loading
+    activateMapEngine();
+    await loadDevices();
   }
 
   function bindEvents() {
@@ -732,22 +1108,35 @@
       showLogin(true);
     });
 
+    $("map-engine-select").addEventListener("change", (e) => {
+      state.mapEngine = e.target.value;
+      localStorage.setItem(LS_MAP_ENGINE, state.mapEngine);
+      stopReplay();
+      activateMapEngine();
+    });
+
+    $("btn-use-selfhosted").addEventListener("click", () => {
+      state.mapEngine = HAS_WEBGL ? "selfhosted-light" : "leaflet-light";
+      localStorage.setItem(LS_MAP_ENGINE, state.mapEngine);
+      activateMapEngine();
+    });
+
     const openSettings = () => {
       $("input-maps-key").value = localStorage.getItem(LS_MAPS_KEY) || "";
       $("settings-overlay").classList.remove("hidden");
     };
     $("btn-settings").addEventListener("click", openSettings);
     $("btn-open-settings-inline").addEventListener("click", openSettings);
-    $("btn-close-settings").addEventListener("click", () =>
-      $("settings-overlay").classList.add("hidden")
-    );
+    $("btn-close-settings").addEventListener("click", () => $("settings-overlay").classList.add("hidden"));
     $("btn-save-maps-key").addEventListener("click", () => {
       const key = $("input-maps-key").value.trim();
       if (key) localStorage.setItem(LS_MAPS_KEY, key);
       $("settings-overlay").classList.add("hidden");
-      state.map = null;
-      state.mapsLoaded = false;
-      ensureGoogleMapsLoaded();
+      state.gMap = null;
+      state.gMapsLoaded = false;
+      state.mapEngine = "google";
+      localStorage.setItem(LS_MAP_ENGINE, "google");
+      activateMapEngine();
     });
     $("btn-clear-maps-key").addEventListener("click", () => {
       localStorage.removeItem(LS_MAPS_KEY);
@@ -777,10 +1166,7 @@
     $("btn-resolve-all").addEventListener("click", resolveAllUncachedPoints);
 
     $("chk-autorefresh").addEventListener("change", (e) => {
-      if (state.autoRefreshTimer) {
-        clearInterval(state.autoRefreshTimer);
-        state.autoRefreshTimer = null;
-      }
+      if (state.autoRefreshTimer) { clearInterval(state.autoRefreshTimer); state.autoRefreshTimer = null; }
       if (e.target.checked) {
         state.autoRefreshTimer = setInterval(() => {
           loadDevices();
@@ -795,10 +1181,7 @@
       moveReplayMarker(Number(e.target.value));
     });
     $("replay-speed").addEventListener("change", () => {
-      if (state.replayTimer) {
-        stopReplay();
-        toggleReplay();
-      }
+      if (state.replayTimer) { stopReplay(); toggleReplay(); }
     });
   }
 

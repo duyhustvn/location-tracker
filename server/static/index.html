@@ -3,7 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Location Tracker — Admin Dashboard (Google Maps)</title>
+  <title>Location Tracker — Self-Hosted Map Dashboard</title>
+  <link rel="stylesheet" href="/vendor/maplibre-gl.css" />
+  <link rel="stylesheet" href="/vendor/leaflet.css" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -14,7 +16,7 @@
         <span class="dot-live"></span>
         <h2>Location Tracker Admin</h2>
       </div>
-      <p class="muted">Đăng nhập để quản lý thiết bị và xem lịch sử lộ trình trên Google Maps.</p>
+      <p class="muted">Đăng nhập để quản lý thiết bị và xem lịch sử lộ trình trên bản đồ Self-hosted.</p>
       <form id="login-form">
         <label>
           <span>Tên đăng nhập</span>
@@ -30,15 +32,16 @@
     </div>
   </div>
 
-  <!-- Settings Modal (Google Maps API Key) -->
+  <!-- Settings Modal (Optional Google Maps API Key) -->
   <div id="settings-overlay" class="overlay hidden">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Cài đặt Google Maps API</h3>
+        <h3>Cài đặt Google Maps API (Tùy chọn)</h3>
         <button id="btn-close-settings" class="btn-icon" title="Đóng">✕</button>
       </div>
       <p class="muted">
-        Nhập Google Maps JavaScript API Key để hiển thị bản đồ (ưu tiên dùng key từ ENV của server nếu đã cấu hình; key nhập ở đây được lưu trên trình duyệt của bạn).
+        Mặc định hệ thống chạy <strong>100% Self-hosted (MapLibre + PMTiles)</strong> miễn phí không cần API Key.
+        Bạn chỉ cần nhập Google Maps Key nếu muốn chuyển chế độ bản đồ sang Google Maps.
       </p>
       <label>
         <span>Google Maps JavaScript API Key</span>
@@ -46,7 +49,7 @@
       </label>
       <div class="modal-actions">
         <button id="btn-clear-maps-key" class="btn btn-ghost">Xóa key local</button>
-        <button id="btn-save-maps-key" class="btn btn-primary">Lưu & Tải bản đồ</button>
+        <button id="btn-save-maps-key" class="btn btn-primary">Lưu & Dùng Google Maps</button>
       </div>
     </div>
   </div>
@@ -59,12 +62,20 @@
         <span class="dot-live"></span>
         <h1>Location Tracker</h1>
         <span class="badge badge-tls">HTTPS</span>
-        <span id="quota-badge" class="badge badge-info" title="Lượt gọi Reverse Geocoding API hôm nay">
+        <span id="map-badge" class="badge badge-map">Map: Self-hosted</span>
+        <span id="quota-badge" class="badge badge-info" title="Lượt gọi Reverse Geocoding hôm nay">
           Geocode: 0 / 0
         </span>
       </div>
       <div class="topbar-right">
-        <button id="btn-settings" class="btn btn-ghost">⚙ Google Maps Key</button>
+        <select id="map-engine-select" class="select-sm" title="Chọn nền bản đồ">
+          <option value="selfhosted-light" selected>Self-hosted (Sáng)</option>
+          <option value="selfhosted-dark">Self-hosted (Tối)</option>
+          <option value="leaflet-light">Self-hosted 2D (Sáng)</option>
+          <option value="leaflet-dark">Self-hosted 2D (Tối)</option>
+          <option value="google">Google Maps</option>
+        </select>
+        <button id="btn-settings" class="btn btn-ghost">⚙ Google Key</button>
         <button id="btn-logout" class="btn btn-ghost hidden">Đăng xuất</button>
       </div>
     </header>
@@ -111,14 +122,19 @@
 
         <!-- Map Container -->
         <section class="map-section">
-          <div id="map" class="map-canvas"></div>
-          <div id="map-placeholder" class="map-placeholder">
+          <div id="map-libre" class="map-canvas"></div>
+          <div id="map-leaflet" class="map-canvas hidden"></div>
+          <div id="map-google" class="map-canvas hidden"></div>
+          <div id="map-placeholder" class="map-placeholder hidden">
             <div class="placeholder-card">
               <h3>Chưa có Google Maps API Key</h3>
               <p class="muted">
-                Cấu hình <code>GOOGLE_MAPS_API_KEY</code> trong file <code>.env</code> của server hoặc bấm nút bên dưới để nhập API Key trực tiếp và hiển thị Google Maps.
+                Bạn có thể nhập Google Maps Key để dùng Google Maps, hoặc chuyển lại sang chế độ <strong>Self-hosted (Miễn phí)</strong> ở góc trên bên phải.
               </p>
-              <button id="btn-open-settings-inline" class="btn btn-primary">Nhập Google Maps API Key</button>
+              <div style="display:flex; gap:8px;">
+                <button id="btn-use-selfhosted" class="btn btn-accent">Dùng bản đồ Self-hosted</button>
+                <button id="btn-open-settings-inline" class="btn btn-primary">Nhập Google Maps Key</button>
+              </div>
             </div>
           </div>
 
@@ -172,6 +188,11 @@
     </div>
   </div>
 
+  <script src="/vendor/maplibre-gl.js"></script>
+  <script src="/vendor/pmtiles.js"></script>
+  <script src="/vendor/basemaps.js"></script>
+  <script src="/vendor/leaflet.js"></script>
+  <script src="/vendor/protomaps-leaflet.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

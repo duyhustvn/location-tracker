@@ -48,11 +48,20 @@ pub async fn get_admin_config(
         String::new()
     };
 
+    let pmtiles_path = crate::routes::resolve_tiles_dir().join("vietnam.pmtiles");
+    let pmtiles_available = pmtiles_path.is_file();
+    let geocoder_selfhosted = state.config.nominatim_url.contains("127.0.0.1")
+        || state.config.nominatim_url.contains("localhost")
+        || state.config.nominatim_url.contains("nominatim:");
+
     Json(json!({
         "auth_enabled": state.config.auth_enabled,
         "authenticated": authenticated,
         "google_maps_api_key": maps_key,
+        "pmtiles_available": pmtiles_available,
+        "pmtiles_url": if pmtiles_available { "/tiles/vietnam.pmtiles" } else { "" },
         "geocoder_provider": state.geocoder.provider_name(),
+        "geocoder_selfhosted": geocoder_selfhosted,
         "daily_geocode_limit": state.geocoder.daily_limit(),
         "daily_geocode_used": quota_used,
     }))

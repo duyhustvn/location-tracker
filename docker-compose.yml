@@ -113,8 +113,10 @@ services:
       BIND_ADDR: 0.0.0.0:${PUBLIC_HTTPS_PORT:-8443}
       TLS_CERT_PATH: /app/certs/server.pem
       TLS_KEY_PATH: /app/certs/server.key
+      PMTILES_DIR: /app/tiles
     volumes:
       - ./server/certs:/app/certs:ro
+      - ./server/tiles:/app/tiles:ro
     depends_on:
       kafka:
         condition: service_healthy
@@ -125,8 +127,32 @@ services:
       redis:
         condition: service_healthy
 
+  nominatim:
+    image: mediagis/nominatim:5.3
+    container_name: lt_nominatim
+    restart: unless-stopped
+    ports:
+      # Bound to localhost only; Rust server connects via NOMINATIM_URL=http://127.0.0.1:8080
+      - "127.0.0.1:8080:8080"
+    environment:
+      # Mount local PBF outside /nominatim so entrypoint chown -R /nominatim succeeds
+      PBF_PATH: /data/vietnam-latest.osm.pbf
+      IMPORT_STYLE: address
+      THREADS: 4
+    volumes:
+      - nominatim_data:/var/lib/postgresql/16/main
+      - ./server/tiles/vietnam-latest.osm.pbf:/data/vietnam-latest.osm.pbf:ro
+    shm_size: 1gb
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8080/status || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 40
+      start_period: 60s
+
 volumes:
   kafka_data:
   clickhouse_data:
   postgres_data:
   redis_data:
+  nominatim_data:
