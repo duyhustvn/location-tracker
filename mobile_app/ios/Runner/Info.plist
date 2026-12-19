@@ -39,6 +39,19 @@
 	<string>Ứng dụng cần quyền truy cập vị trí luôn bật để tiếp tục ghi nhận và gửi tọa độ định kỳ ngay cả khi tắt màn hình hoặc chạy nền.</string>
 	<key>NSLocationAlwaysUsageDescription</key>
 	<string>Ứng dụng cần quyền truy cập vị trí nền để theo dõi định kỳ ngay cả khi ứng dụng không mở.</string>
+	<key>NSLocationTemporaryUsageDescriptionDictionary</key>
+	<dict>
+		<key>PreciseLocation</key>
+		<string>Ứng dụng cần vị trí chính xác để ghi nhận đúng tọa độ GPS trên bản đồ.</string>
+	</dict>
+	<!-- Required on iOS 14+ when connecting to LAN IP servers (e.g., 192.168.x.x) -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Ứng dụng cần quyền truy cập mạng nội bộ để gửi dữ liệu vị trí qua HTTPS tới máy chủ theo địa chỉ IP bạn nhập.</string>
+	<!-- Allow importing ca.pem certificates cleanly from iOS Files app -->
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<key>UIFileSharingEnabled</key>
+	<true/>
 	<!-- Background execution modes -->
 	<key>UIBackgroundModes</key>
 	<array>

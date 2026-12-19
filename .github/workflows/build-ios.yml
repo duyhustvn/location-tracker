@@ -1,0 +1,201 @@
+name: Build iOS App (.ipa)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: "Chế độ build: unsigned (không cần Apple $99, cài qua Sideloadly/AltStore) hoặc signed (cần Apple Developer Secrets)"
+        required: true
+        default: "unsigned"
+        type: choice
+        options:
+          - unsigned
+          - signed
+      bundle_id:
+        description: "Bundle ID tùy chọn (để trống sẽ giữ mặc định com.locationtracker.locationTracker)"
+        required: false
+        default: ""
+        type: string
+      export_method:
+        description: "Phương thức export khi build signed (ad-hoc hoặc app-store)"
+        required: false
+        default: "ad-hoc"
+        type: choice
+        options:
+          - ad-hoc
+          - app-store
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "mobile_app/**"
+      - ".github/workflows/build-ios.yml"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build-ios:
+    name: Build Flutter iOS (${{ inputs.build_mode || 'unsigned' }})
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        working-directory: mobile_app
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          cache: true
+
+      - name: Verify Xcode & Flutter versions
+        run: |
+          xcodebuild -version
+          flutter --version
+
+      - name: Override Bundle Identifier (if provided)
+        if: ${{ inputs.bundle_id != '' }}
+        run: |
+          sed -i '' "s/com\.locationtracker\.locationTracker/${{ inputs.bundle_id }}/g" ios/Runner.xcodeproj/project.pbxproj
+
+      - name: Install Flutter packages & run tests
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+      - name: Install CocoaPods dependencies
+        run: |
+          cd ios
+          pod install --repo-update
+
+      # =====================================================================
+      # MODE 1: UNSIGNED .ipa (Default — works with $0 / no Apple secrets)
+      # Install on iPhone using Sideloadly or AltStore with any Apple ID
+      # =====================================================================
+      - name: Build Unsigned iOS App & Package .ipa
+        if: ${{ (inputs.build_mode || 'unsigned') == 'unsigned' }}
+        run: |
+          flutter build ios --release --no-codesign
+          mkdir -p build/ios/ipa/Payload
+          cp -r build/ios/iphoneos/Runner.app build/ios/ipa/Payload/
+          cd build/ios/ipa
+          zip -qry LocationTracker-unsigned.ipa Payload
+          ls -lh LocationTracker-unsigned.ipa
+
+      - name: Upload Unsigned .ipa Artifact
+        if: ${{ (inputs.build_mode || 'unsigned') == 'unsigned' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocationTracker-iOS-unsigned
+          path: mobile_app/build/ios/ipa/LocationTracker-unsigned.ipa
+          retention-days: 30
+
+      # =====================================================================
+      # MODE 2: SIGNED .ipa (Requires Apple Developer $99/year Secrets)
+      # Required Secrets:
+      #   IOS_BUILD_CERTIFICATE_BASE64  - base64 of Distribution .p12
+      #   IOS_P12_PASSWORD              - password of .p12
+      #   IOS_PROVISION_PROFILE_BASE64  - base64 of .mobileprovision
+      #   IOS_TEAM_ID                   - Apple Developer 10-char Team ID
+      # =====================================================================
+      - name: Import Apple Signing Certificate & Provisioning Profile
+        if: ${{ inputs.build_mode == 'signed' }}
+        env:
+          BUILD_CERT_B64: ${{ secrets.IOS_BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+          PROVISION_B64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+          KEYCHAIN_PASSWORD: ${{ github.run_id }}
+        run: |
+          if [ -z "$BUILD_CERT_B64" ] || [ -z "$PROVISION_B64" ]; then
+            echo "ERROR: Missing IOS_BUILD_CERTIFICATE_BASE64 or IOS_PROVISION_PROFILE_BASE64 in GitHub Secrets!"
+            exit 1
+          fi
+
+          CERT_PATH="$RUNNER_TEMP/build_certificate.p12"
+          PP_PATH="$RUNNER_TEMP/build_pp.mobileprovision"
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+
+          echo -n "$BUILD_CERT_B64" | base64 --decode -o "$CERT_PATH"
+          echo -n "$PROVISION_B64" | base64 --decode -o "$PP_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PP_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/"
+
+          # Extract Profile UUID & Name for ExportOptions.plist
+          PP_PLIST="$RUNNER_TEMP/pp.plist"
+          security cms -D -i "$PP_PATH" > "$PP_PLIST"
+          PP_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$PP_PLIST")
+          APP_ID=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" "$PP_PLIST")
+          BUNDLE_ID="${APP_ID#*.}"
+
+          echo "PP_NAME=$PP_NAME" >> "$GITHUB_ENV"
+          echo "SIGNED_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
+
+      - name: Build Signed .ipa
+        if: ${{ inputs.build_mode == 'signed' }}
+        env:
+          TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          EXPORT_METHOD: ${{ inputs.export_method || 'ad-hoc' }}
+        run: |
+          # Sync Bundle ID & manual signing settings for headless Xcode archive
+          sed -i '' "s/com\.locationtracker\.locationTracker/${SIGNED_BUNDLE_ID}/g" ios/Runner.xcodeproj/project.pbxproj
+          {
+            echo ""
+            echo "DEVELOPMENT_TEAM = ${TEAM_ID}"
+            echo "CODE_SIGN_STYLE = Manual"
+            echo "CODE_SIGN_IDENTITY = Apple Distribution"
+            echo "PROVISIONING_PROFILE_SPECIFIER = ${PP_NAME}"
+          } >> ios/Flutter/Release.xcconfig
+
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${SIGNED_BUNDLE_ID}</key>
+              <string>${PP_NAME}</string>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+
+          flutter build ipa --release --export-options-plist="$RUNNER_TEMP/ExportOptions.plist"
+          ls -lh build/ios/ipa/*.ipa
+
+      - name: Upload Signed .ipa Artifact
+        if: ${{ inputs.build_mode == 'signed' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocationTracker-iOS-signed
+          path: mobile_app/build/ios/ipa/*.ipa
+          retention-days: 30
+
+      - name: Clean up temporary Keychain
+        if: ${{ always() && inputs.build_mode == 'signed' }}
+        run: |
+          security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/build_certificate.p12" "$RUNNER_TEMP/build_pp.mobileprovision" "$RUNNER_TEMP/pp.plist" || true
