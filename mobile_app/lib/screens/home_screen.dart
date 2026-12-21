@@ -114,12 +114,16 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _pickCaFile() async {
     try {
-      final files = await FilePicker.pickFiles(
+      final result = await FilePicker.pickFiles(
         type: FileType.custom,
         allowedExtensions: ['pem', 'crt', 'cer'],
       );
-      if (files.isEmpty || files.first.path == null) return;
-      final content = await File(files.first.path!).readAsString();
+      if (result == null ||
+          result.files.isEmpty ||
+          result.files.first.path == null) {
+        return;
+      }
+      final content = await File(result.files.first.path!).readAsString();
       if (!content.contains('BEGIN CERTIFICATE')) {
         _showSnack('File không phải chứng chỉ PEM hợp lệ.', isError: true);
         return;
