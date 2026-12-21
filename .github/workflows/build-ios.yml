@@ -72,10 +72,10 @@ jobs:
           flutter analyze --no-fatal-infos
           flutter test
 
-      - name: Install CocoaPods dependencies
+      - name: Prepare iOS build & CocoaPods dependencies
         run: |
-          cd ios
-          pod install --repo-update
+          flutter precache --ios
+          flutter build ios --release --no-codesign --config-only
 
       # =====================================================================
       # MODE 1: UNSIGNED .ipa (Default — works with $0 / no Apple secrets)
