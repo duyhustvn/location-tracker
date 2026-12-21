@@ -131,7 +131,40 @@ Mọi cấu hình iOS (`Info.plist`: Always Location, `UIBackgroundModes: locati
 
 ---
 
-## 5. Mở rộng sang 6 tháng / 1 năm / Nhiều năm (ClickHouse)
+## 5. Chuyển đổi & So sánh PostgreSQL/PostGIS ↔ MongoDB (Repository Pattern)
+
+Hệ thống áp dụng **Repository + Factory Pattern (`trait MetadataRepository`)** cho tầng metadata thiết bị (`devices`) và spatial geocode cache (`geocode_cache` — PostGIS `ST_DWithin(20m)` hoặc MongoDB `2dsphere` `$nearSphere(20m)` + TTL index). Toàn bộ tầng nghiệp vụ không phụ thuộc DB cụ thể.
+
+### Bước 1: Bật MongoDB song song (đã có sẵn trong `docker-compose.yml`)
+```bash
+docker compose up -d mongodb
+```
+
+### Bước 2: Migrate dữ liệu qua lại 2 chiều bằng 1 lệnh
+```bash
+# Trên Docker (server public):
+sudo docker exec lt_server /app/location-server --migrate pg-to-mongo
+# Hoặc chiều ngược lại:
+sudo docker exec lt_server /app/location-server --migrate mongo-to-pg
+
+# Hoặc chạy ở máy local:
+make migrate-pg-to-mongo
+```
+
+### Bước 3: Đổi 1 dòng trong `server/.env` & khởi động lại `lt_server`
+```env
+METADATA_DB_BACKEND=mongodb   # hoặc postgres
+MONGODB_URL=mongodb://127.0.0.1:27027
+MONGODB_DB=location_tracker
+```
+```bash
+docker compose up -d --no-build --force-recreate location-server
+```
+Kiểm tra DB đang chạy qua `GET /api/v1/health` (`"metadata_db_backend": "mongodb"` hoặc `"postgres"`).
+
+---
+
+## 6. Mở rộng sang 6 tháng / 1 năm / Nhiều năm (ClickHouse)
 Xem chú thích trong `server/migrations/clickhouse/001_init.sql`:
 - **30–90 ngày**: Điều chỉnh `TTL toDateTime(recorded_at) + INTERVAL 90 DAY DELETE`.
 - **6 tháng – 1 năm**: Gắn S3/MinIO Storage Policy (`TO VOLUME 's3_cold'`) để tự đẩy dữ liệu > 30 ngày từ NVMe sang Object Storage giá rẻ mà không đổi câu SQL.

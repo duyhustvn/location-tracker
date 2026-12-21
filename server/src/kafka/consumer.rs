@@ -10,12 +10,12 @@ use tracing::{error, info, warn};
 
 use crate::config::AppConfig;
 use crate::models::LocationEvent;
-use crate::storage::{LocationRepository, postgres::PostgresStore, redis::RedisStore};
+use crate::storage::{LocationRepository, MetadataRepository, redis::RedisStore};
 
 pub struct KafkaBatchWorker {
     consumer: StreamConsumer,
     location_repo: Arc<dyn LocationRepository>,
-    postgres: PostgresStore,
+    metadata_repo: Arc<dyn MetadataRepository>,
     redis: RedisStore,
     batch_max_size: usize,
     flush_interval: Duration,
@@ -25,7 +25,7 @@ impl KafkaBatchWorker {
     pub fn new(
         config: &AppConfig,
         location_repo: Arc<dyn LocationRepository>,
-        postgres: PostgresStore,
+        metadata_repo: Arc<dyn MetadataRepository>,
         redis: RedisStore,
     ) -> Result<Self> {
         let consumer: StreamConsumer = ClientConfig::new()
@@ -46,7 +46,7 @@ impl KafkaBatchWorker {
         Ok(Self {
             consumer,
             location_repo,
-            postgres,
+            metadata_repo,
             redis,
             batch_max_size: config.batch_max_size.max(1),
             flush_interval: Duration::from_millis(config.batch_flush_interval_ms.max(100)),
@@ -125,24 +125,31 @@ impl KafkaBatchWorker {
             return;
         }
 
-        // 2. Update Redis hot state & Postgres device metadata in parallel
-        let (redis_res, pg_res) = tokio::join!(
+        // 2. Update Redis hot state & Metadata DB (Postgres or MongoDB) in parallel
+        let (redis_res, meta_res) = tokio::join!(
             self.redis.update_device_states_batch(buffer),
-            self.postgres.batch_upsert_devices(buffer)
+            self.metadata_repo.batch_upsert_devices(buffer)
         );
 
         if let Err(err) = redis_res {
             warn!("Redis hot state batch update failed (non-fatal): {err:#}");
         }
-        if let Err(err) = pg_res {
-            warn!("Postgres device metadata batch upsert failed (non-fatal): {err:#}");
+        if let Err(err) = meta_res {
+            warn!(
+                backend = self.metadata_repo.backend_name(),
+                "Metadata DB device batch upsert failed (non-fatal): {err:#}"
+            );
         }
 
         // 3. Commit Kafka offsets ONLY AFTER ClickHouse durable write succeeded
         if let Err(err) = self.consumer.commit_consumer_state(CommitMode::Async) {
             error!("Kafka offset commit error: {err}");
         } else {
-            info!(count, "Flushed location batch to ClickHouse + Redis + Postgres");
+            info!(
+                count,
+                metadata_db = self.metadata_repo.backend_name(),
+                "Flushed location batch to ClickHouse + Redis + Metadata DB"
+            );
         }
 
         buffer.clear();

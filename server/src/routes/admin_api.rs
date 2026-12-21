@@ -60,6 +60,7 @@ pub async fn get_admin_config(
         "google_maps_api_key": maps_key,
         "pmtiles_available": pmtiles_available,
         "pmtiles_url": if pmtiles_available { "/tiles/vietnam.pmtiles" } else { "" },
+        "metadata_db_backend": state.metadata_repo.backend_name(),
         "geocoder_provider": state.geocoder.provider_name(),
         "geocoder_selfhosted": geocoder_selfhosted,
         "daily_geocode_limit": state.geocoder.daily_limit(),
@@ -128,7 +129,7 @@ pub async fn list_devices(
     let offset = q.offset.unwrap_or(0);
 
     match state
-        .postgres
+        .metadata_repo
         .list_devices(q.search.as_deref(), limit, offset)
         .await
     {
@@ -147,7 +148,10 @@ pub async fn list_devices(
                 .into_response()
         }
         Err(err) => {
-            error!("Postgres list_devices error: {err:#}");
+            error!(
+                backend = state.metadata_repo.backend_name(),
+                "Metadata DB list_devices error: {err:#}"
+            );
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "Failed to fetch devices" })),

@@ -15,7 +15,7 @@ use crate::models::{
     GeocodeEntry, GeocodePointQuery, LocationHistoryRow, ResolvedAddressItem, StayPoint,
     compute_geohash8, haversine_meters,
 };
-use crate::storage::{postgres::PostgresStore, redis::RedisStore};
+use crate::storage::{MetadataRepository, redis::RedisStore};
 
 #[async_trait]
 pub trait GeocoderProvider: Send + Sync {
@@ -35,7 +35,7 @@ pub trait GeocoderProvider: Send + Sync {
 #[derive(Clone)]
 pub struct LazyGeocodeService {
     provider: Arc<dyn GeocoderProvider>,
-    postgres: PostgresStore,
+    metadata_repo: Arc<dyn MetadataRepository>,
     redis: RedisStore,
     daily_limit: i64,
     cache_ttl_days: i64,
@@ -45,7 +45,11 @@ pub struct LazyGeocodeService {
 }
 
 impl LazyGeocodeService {
-    pub fn new(config: &AppConfig, postgres: PostgresStore, redis: RedisStore) -> Result<Self> {
+    pub fn new(
+        config: &AppConfig,
+        metadata_repo: Arc<dyn MetadataRepository>,
+        redis: RedisStore,
+    ) -> Result<Self> {
         let provider: Arc<dyn GeocoderProvider> = match config.geocoder_provider {
             GeocoderProviderKind::Google if !config.google_maps_api_key.is_empty() => {
                 Arc::new(google::GoogleGeocoder::new(config.google_maps_api_key.clone())?)
@@ -60,7 +64,7 @@ impl LazyGeocodeService {
 
         Ok(Self {
             provider,
-            postgres,
+            metadata_repo,
             redis,
             daily_limit: config.daily_geocode_limit,
             cache_ttl_days: config.geocode_cache_ttl_days,
@@ -113,7 +117,7 @@ impl LazyGeocodeService {
 
         // L2a: Postgres exact geohash batch
         let l2a_hits = self
-            .postgres
+            .metadata_repo
             .get_geocode_batch(&miss_l1)
             .await
             .unwrap_or_default();
@@ -132,7 +136,7 @@ impl LazyGeocodeService {
         for gh in miss_l2a {
             if let Some(&(lat, lng)) = unique_points.get(&gh)
                 && let Ok(Some(nearby)) = self
-                    .postgres
+                    .metadata_repo
                     .find_geocode_nearby(lat, lng, self.radius_meters)
                     .await
             {
@@ -171,7 +175,7 @@ impl LazyGeocodeService {
             .cloned()
             .collect();
         let l2a_hits = self
-            .postgres
+            .metadata_repo
             .get_geocode_batch(&miss_l1)
             .await
             .unwrap_or_default();
@@ -206,7 +210,7 @@ impl LazyGeocodeService {
 
             // L2b PostGIS radius hit
             if let Ok(Some(nearby)) = self
-                .postgres
+                .metadata_repo
                 .find_geocode_nearby(lat, lng, self.radius_meters)
                 .await
             {
@@ -271,7 +275,7 @@ impl LazyGeocodeService {
             // External provider call
             match self.provider.reverse_geocode(lat, lng, &gh).await {
                 Ok(entry) => {
-                    if let Err(err) = self.postgres.upsert_geocode(&entry, self.cache_ttl_days).await
+                    if let Err(err) = self.metadata_repo.upsert_geocode(&entry, self.cache_ttl_days).await
                     {
                         warn!("Failed to persist geocode_cache in Postgres: {err:#}");
                     }

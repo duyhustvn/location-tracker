@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 
 use crate::models::{DeviceSummary, GeocodeEntry, LocationEvent};
+use crate::storage::MetadataRepository;
 
 #[derive(Clone)]
 pub struct PostgresStore {
@@ -22,8 +24,15 @@ impl PostgresStore {
 
         Ok(Self { pool })
     }
+}
 
-    pub async fn ensure_schema(&self) -> Result<()> {
+#[async_trait]
+impl MetadataRepository for PostgresStore {
+    fn backend_name(&self) -> &'static str {
+        "postgres"
+    }
+
+    async fn ensure_schema(&self) -> Result<()> {
         let statements = [
             "CREATE EXTENSION IF NOT EXISTS postgis",
             "CREATE TABLE IF NOT EXISTS devices (
@@ -63,13 +72,13 @@ impl PostgresStore {
         Ok(())
     }
 
-    pub async fn ping(&self) -> Result<()> {
+    async fn ping(&self) -> Result<()> {
         sqlx::query("SELECT 1").execute(&self.pool).await?;
         Ok(())
     }
 
     /// Coalesces events by device_id (keeping latest timestamp) and upserts in ONE SQL call.
-    pub async fn batch_upsert_devices(&self, events: &[LocationEvent]) -> Result<()> {
+    async fn batch_upsert_devices(&self, events: &[LocationEvent]) -> Result<()> {
         if events.is_empty() {
             return Ok(());
         }
@@ -137,7 +146,7 @@ impl PostgresStore {
         Ok(())
     }
 
-    pub async fn list_devices(
+    async fn list_devices(
         &self,
         search: Option<&str>,
         limit: i64,
@@ -190,7 +199,7 @@ impl PostgresStore {
     }
 
     /// L2a: Exact geohash batch lookup in a single query.
-    pub async fn get_geocode_batch(
+    async fn get_geocode_batch(
         &self,
         geohashes: &[String],
     ) -> Result<HashMap<String, GeocodeEntry>> {
@@ -231,7 +240,7 @@ impl PostgresStore {
     }
 
     /// L2b: PostGIS spatial radius lookup (eliminates geohash cell-boundary cache misses).
-    pub async fn find_geocode_nearby(
+    async fn find_geocode_nearby(
         &self,
         lat: f64,
         lng: f64,
@@ -275,9 +284,8 @@ impl PostgresStore {
         }))
     }
 
-    pub async fn upsert_geocode(&self, entry: &GeocodeEntry, ttl_days: i64) -> Result<()> {
+    async fn upsert_geocode(&self, entry: &GeocodeEntry, ttl_days: i64) -> Result<()> {
         let expires_at: Option<DateTime<Utc>> = if entry.is_empty {
-            // Negative cache expires after 24h
             Some(Utc::now() + Duration::hours(24))
         } else if ttl_days > 0 {
             Some(Utc::now() + Duration::days(ttl_days))
@@ -329,5 +337,140 @@ impl PostgresStore {
         .await?;
 
         Ok(())
+    }
+
+    async fn export_all_devices(&self) -> Result<Vec<DeviceSummary>> {
+        let rows = sqlx::query(
+            "SELECT id, name, last_seen_at, last_latitude, last_longitude, last_geohash
+             FROM devices",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| DeviceSummary {
+                id: r.get("id"),
+                name: r.get("name"),
+                last_seen_at: r.get("last_seen_at"),
+                last_latitude: r.get("last_latitude"),
+                last_longitude: r.get("last_longitude"),
+                last_geohash: r.get("last_geohash"),
+                speed: None,
+                battery_level: None,
+                accuracy: None,
+            })
+            .collect())
+    }
+
+    async fn export_all_geocodes(&self) -> Result<Vec<(GeocodeEntry, Option<DateTime<Utc>>)>> {
+        let rows = sqlx::query(
+            "SELECT geohash, latitude, longitude, formatted_address, street, ward,
+                    district, city, country, place_id, provider, is_empty, expires_at
+             FROM geocode_cache",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let entry = GeocodeEntry {
+                    geohash: r.get("geohash"),
+                    latitude: r.get("latitude"),
+                    longitude: r.get("longitude"),
+                    formatted_address: r.get("formatted_address"),
+                    street: r.get("street"),
+                    ward: r.get("ward"),
+                    district: r.get("district"),
+                    city: r.get("city"),
+                    country: r.get("country"),
+                    place_id: r.get("place_id"),
+                    provider: r.get("provider"),
+                    is_empty: r.get("is_empty"),
+                };
+                let exp: Option<DateTime<Utc>> = r.get("expires_at");
+                (entry, exp)
+            })
+            .collect())
+    }
+
+    async fn import_devices(&self, devices: &[DeviceSummary]) -> Result<usize> {
+        let mut count = 0;
+        for d in devices {
+            sqlx::query(
+                "INSERT INTO devices (id, name, last_seen_at, last_latitude, last_longitude, last_geohash)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (id) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    last_seen_at = EXCLUDED.last_seen_at,
+                    last_latitude = EXCLUDED.last_latitude,
+                    last_longitude = EXCLUDED.last_longitude,
+                    last_geohash = EXCLUDED.last_geohash",
+            )
+            .bind(&d.id)
+            .bind(&d.name)
+            .bind(d.last_seen_at)
+            .bind(d.last_latitude)
+            .bind(d.last_longitude)
+            .bind(&d.last_geohash)
+            .execute(&self.pool)
+            .await?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    async fn import_geocodes(
+        &self,
+        entries: &[(GeocodeEntry, Option<DateTime<Utc>>)],
+    ) -> Result<usize> {
+        let mut count = 0;
+        for (entry, exp) in entries {
+            sqlx::query(
+                "INSERT INTO geocode_cache (
+                    geohash, latitude, longitude, geom,
+                    formatted_address, street, ward, district, city, country,
+                    place_id, provider, is_empty, updated_at, expires_at
+                 )
+                 VALUES (
+                    $1, $2, $3, ST_SetSRID(ST_MakePoint($3, $2), 4326),
+                    $4, $5, $6, $7, $8, $9,
+                    $10, $11, $12, NOW(), $13
+                 )
+                 ON CONFLICT (geohash) DO UPDATE SET
+                    latitude = EXCLUDED.latitude,
+                    longitude = EXCLUDED.longitude,
+                    geom = EXCLUDED.geom,
+                    formatted_address = EXCLUDED.formatted_address,
+                    street = EXCLUDED.street,
+                    ward = EXCLUDED.ward,
+                    district = EXCLUDED.district,
+                    city = EXCLUDED.city,
+                    country = EXCLUDED.country,
+                    place_id = EXCLUDED.place_id,
+                    provider = EXCLUDED.provider,
+                    is_empty = EXCLUDED.is_empty,
+                    updated_at = NOW(),
+                    expires_at = EXCLUDED.expires_at",
+            )
+            .bind(&entry.geohash)
+            .bind(entry.latitude)
+            .bind(entry.longitude)
+            .bind(&entry.formatted_address)
+            .bind(&entry.street)
+            .bind(&entry.ward)
+            .bind(&entry.district)
+            .bind(&entry.city)
+            .bind(&entry.country)
+            .bind(&entry.place_id)
+            .bind(&entry.provider)
+            .bind(entry.is_empty)
+            .bind(*exp)
+            .execute(&self.pool)
+            .await?;
+            count += 1;
+        }
+        Ok(count)
     }
 }

@@ -30,6 +30,8 @@ help:
 	@echo "Helpers:"
 	@echo "  make tiles-vn                      Extract self-hosted Vietnam PMTiles (~150MB) -> server/tiles/vietnam.pmtiles"
 	@echo "  make certs PUBLIC_IP=1.2.3.4       Generate Private Root CA + IP-SAN server certs"
+	@echo "  make migrate-pg-to-mongo           Migrate devices & geocode_cache from PostgreSQL -> MongoDB"
+	@echo "  make migrate-mongo-to-pg           Migrate devices & geocode_cache from MongoDB -> PostgreSQL"
 	@echo "  make apk                           Build Android debug APK"
 	@echo "  make apk-release                   Build Android release APK"
 	@echo "  make clean-dist                    Remove $(DIST_DIR)/"
@@ -98,6 +100,12 @@ tiles-vn:
 
 certs:
 	./server/scripts/gen_certs.sh $(PUBLIC_IP)
+
+migrate-pg-to-mongo:
+	cd server && cargo run -- --migrate pg-to-mongo
+
+migrate-mongo-to-pg:
+	cd server && cargo run -- --migrate mongo-to-pg
 
 apk:
 	cd mobile_app && flutter build apk --debug

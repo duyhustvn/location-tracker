@@ -17,6 +17,14 @@
 
   const HAS_WEBGL = isWebGLAvailable();
 
+  // Vietnam geographic bounds (mainland + Hoang Sa & Truong Sa archipelagos)
+  const VN_BOUNDS_LEAFLET = [[5.5, 101.5], [24.0, 118.5]];
+  const VN_BOUNDS_MAPLIBRE = [[101.5, 5.5], [118.5, 24.0]];
+  const VN_SOVEREIGNTY_LABELS = [
+    { name: "Quần đảo Hoàng Sa", sub: "(Việt Nam)", lat: 16.50, lng: 112.00 },
+    { name: "Quần đảo Trường Sa", sub: "(Việt Nam)", lat: 9.50, lng: 114.20 },
+  ];
+
   const state = {
     config: null,
     devices: [],
@@ -36,6 +44,7 @@
     // Leaflet + protomaps-leaflet (Self-Hosted 2D Canvas PMTiles — NO WebGL needed!)
     lfMap: null,
     lfBaseLayer: null,
+    lfLabelLayer: null,
     lfTrackLayer: null,
     lfReplayMarker: null,
     lfPopup: null,
@@ -171,9 +180,13 @@
       state.lfMap = window.L.map("map-leaflet", {
         center: [21.028511, 105.854165],
         zoom: 12,
+        minZoom: 5,
+        maxBounds: VN_BOUNDS_LEAFLET,
+        maxBoundsViscosity: 0.85,
         preferCanvas: true,
       });
       state.lfMap.attributionControl.setPrefix(false);
+      state.lfLabelLayer = window.L.layerGroup().addTo(state.lfMap);
       state.lfTrackLayer = window.L.layerGroup().addTo(state.lfMap);
       state.lfPopup = window.L.popup({ maxWidth: 300 });
     }
@@ -198,6 +211,22 @@
       });
     }
     state.lfBaseLayer.addTo(state.lfMap);
+
+    // Render Vietnamese sovereignty labels (Hoang Sa & Truong Sa)
+    if (state.lfLabelLayer) {
+      state.lfLabelLayer.clearLayers();
+      const darkCls = flavor === "dark" ? " dark" : "";
+      VN_SOVEREIGNTY_LABELS.forEach((lbl) => {
+        const icon = window.L.divIcon({
+          className: "leaflet-div-icon-clean",
+          html: `<div class="vn-island-label${darkCls}">${lbl.name}<div class="vn-island-sub">${lbl.sub}</div></div>`,
+          iconSize: [140, 28],
+          iconAnchor: [70, 14],
+        });
+        window.L.marker([lbl.lat, lbl.lng], { icon, interactive: false, zIndexOffset: 50 }).addTo(state.lfLabelLayer);
+      });
+    }
+
     setTimeout(() => state.lfMap && state.lfMap.invalidateSize(), 50);
     renderMapTrack();
   }
@@ -357,6 +386,8 @@
         style: buildMapLibreStyle(flavor),
         center: [105.854165, 21.028511],
         zoom: 12,
+        minZoom: 5,
+        maxBounds: VN_BOUNDS_MAPLIBRE,
         attributionControl: true,
       });
       state.mlMap.addControl(new window.maplibregl.NavigationControl(), "top-right");
@@ -380,6 +411,41 @@
   function ensureMapLibreTrackLayers() {
     const map = state.mlMap;
     if (!map) return;
+
+    // Vietnamese sovereignty labels (Hoang Sa & Truong Sa)
+    if (!map.getSource("vn-sovereignty-labels")) {
+      map.addSource("vn-sovereignty-labels", {
+        type: "geojson",
+        data: {
+          type: "FeatureCollection",
+          features: VN_SOVEREIGNTY_LABELS.map((lbl) => ({
+            type: "Feature",
+            geometry: { type: "Point", coordinates: [lbl.lng, lbl.lat] },
+            properties: { label: `${lbl.name}\n${lbl.sub}` },
+          })),
+        },
+      });
+    }
+    if (!map.getLayer("vn-sovereignty-labels-layer")) {
+      const isDark = state.mapEngine === "selfhosted-dark";
+      map.addLayer({
+        id: "vn-sovereignty-labels-layer",
+        type: "symbol",
+        source: "vn-sovereignty-labels",
+        layout: {
+          "text-field": ["get", "label"],
+          "text-font": ["Noto Sans Medium"],
+          "text-size": 12,
+          "text-anchor": "center",
+          "text-allow-overlap": true,
+        },
+        paint: {
+          "text-color": isDark ? "#bfdbfe" : "#1e3a8a",
+          "text-halo-color": isDark ? "#0f172a" : "#ffffff",
+          "text-halo-width": 1.8,
+        },
+      });
+    }
 
     if (!map.getSource("track-line")) {
       map.addSource("track-line", { type: "geojson", data: { type: "FeatureCollection", features: [] } });

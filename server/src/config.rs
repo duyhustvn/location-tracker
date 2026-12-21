@@ -13,6 +13,12 @@ pub enum GeocoderProviderKind {
     Nominatim,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataDbBackend {
+    Postgres,
+    MongoDb,
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub bind_addr: String,
@@ -40,8 +46,11 @@ pub struct AppConfig {
     pub clickhouse_user: String,
     pub clickhouse_password: String,
 
-    // PostgreSQL + PostGIS
+    // Metadata & Spatial Geocode DB (Repository Pattern: postgres | mongodb)
+    pub metadata_db_backend: MetadataDbBackend,
     pub database_url: String,
+    pub mongodb_url: String,
+    pub mongodb_db: String,
 
     // Redis
     pub redis_url: String,
@@ -67,6 +76,14 @@ impl AppConfig {
         let geocoder_provider = match env_or("GEOCODER_PROVIDER", "nominatim").to_lowercase().as_str() {
             "google" => GeocoderProviderKind::Google,
             _ => GeocoderProviderKind::Nominatim,
+        };
+
+        let metadata_db_backend = match env_or("METADATA_DB_BACKEND", "postgres")
+            .to_lowercase()
+            .as_str()
+        {
+            "mongo" | "mongodb" => MetadataDbBackend::MongoDb,
+            _ => MetadataDbBackend::Postgres,
         };
 
         Self {
@@ -97,10 +114,13 @@ impl AppConfig {
             clickhouse_user: env_or("CLICKHOUSE_USER", "tracker"),
             clickhouse_password: env_or("CLICKHOUSE_PASSWORD", "tracker_password"),
 
+            metadata_db_backend,
             database_url: env_or(
                 "DATABASE_URL",
                 "postgres://tracker:tracker_password@127.0.0.1:5432/location_tracker",
             ),
+            mongodb_url: env_or("MONGODB_URL", "mongodb://127.0.0.1:27027"),
+            mongodb_db: env_or("MONGODB_DB", "location_tracker"),
 
             redis_url: env_or("REDIS_URL", "redis://127.0.0.1:6379"),
 

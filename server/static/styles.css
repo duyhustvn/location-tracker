@@ -261,6 +261,26 @@ tbody tr.selected { background: rgba(59, 130, 246, 0.22); }
 .leaflet-container { background: #0b1220; font-family: inherit; }
 .leaflet-popup-content-wrapper { border-radius: 9px !important; }
 .leaflet-div-icon-clean { background: transparent; border: none; }
+.vn-island-label {
+  pointer-events: none;
+  white-space: nowrap;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: #1e3a8a;
+  text-shadow: 0 0 4px rgba(255, 255, 255, 0.95), 0 0 8px rgba(255, 255, 255, 0.85);
+  letter-spacing: 0.2px;
+  line-height: 1.25;
+}
+.vn-island-label.dark {
+  color: #bfdbfe;
+  text-shadow: 0 0 5px rgba(15, 23, 42, 0.95), 0 0 8px rgba(15, 23, 42, 0.9);
+}
+.vn-island-sub {
+  font-size: 9.5px;
+  font-weight: 600;
+  opacity: 0.9;
+}
 
 @media (max-width: 900px) {
   .main-layout { flex-direction: column; }

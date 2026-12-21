@@ -17,14 +17,14 @@ use tower_http::trace::TraceLayer;
 use crate::config::AppConfig;
 use crate::geocoder::LazyGeocodeService;
 use crate::kafka::producer::KafkaLocationProducer;
-use crate::storage::{LocationRepository, postgres::PostgresStore, redis::RedisStore};
+use crate::storage::{LocationRepository, MetadataRepository, redis::RedisStore};
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
     pub producer: KafkaLocationProducer,
     pub location_repo: Arc<dyn LocationRepository>,
-    pub postgres: PostgresStore,
+    pub metadata_repo: Arc<dyn MetadataRepository>,
     pub redis: RedisStore,
     pub geocoder: LazyGeocodeService,
 }

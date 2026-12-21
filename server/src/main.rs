@@ -20,10 +20,10 @@ use crate::geocoder::LazyGeocodeService;
 use crate::kafka::consumer::KafkaBatchWorker;
 use crate::kafka::producer::KafkaLocationProducer;
 use crate::routes::{AppState, build_router};
-use crate::storage::LocationRepository;
 use crate::storage::clickhouse::ClickHouseStore;
-use crate::storage::postgres::PostgresStore;
+use crate::storage::migrate::run_metadata_migration;
 use crate::storage::redis::RedisStore;
+use crate::storage::{LocationRepository, create_metadata_repository};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -38,26 +38,42 @@ async fn main() -> Result<()> {
         .init();
 
     let config = Arc::new(AppConfig::from_env());
+
+    // Optional one-shot DB migration command:
+    //   location-server --migrate pg-to-mongo
+    //   location-server --migrate mongo-to-pg
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--migrate") {
+        let direction = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .context("Usage: location-server --migrate <pg-to-mongo|mongo-to-pg>")?;
+        return run_metadata_migration(direction, &config).await;
+    }
+
     info!(
         mode = ?config.run_mode,
         bind = %config.bind_addr,
         auth_enabled = config.auth_enabled,
+        metadata_db = ?config.metadata_db_backend,
         geocoder = ?config.geocoder_provider,
         "Starting Location Tracker Rust Server (HTTPS-Only)"
     );
 
-    // Connect storage backends
+    // Connect storage backends via Repository + Factory pattern
     let clickhouse = ClickHouseStore::new(&config)?;
     clickhouse
         .ensure_schema()
         .await
         .context("ClickHouse schema initialization failed")?;
 
-    let postgres = PostgresStore::connect(&config.database_url).await?;
-    postgres
-        .ensure_schema()
+    let metadata_repo = create_metadata_repository(&config)
         .await
-        .context("PostgreSQL/PostGIS schema initialization failed")?;
+        .context("Metadata repository initialization failed")?;
+    info!(
+        backend = metadata_repo.backend_name(),
+        "Connected & initialized MetadataRepository"
+    );
 
     let redis = RedisStore::connect(&config.redis_url).await?;
     redis.ping().await.context("Redis ping failed")?;
@@ -70,7 +86,7 @@ async fn main() -> Result<()> {
         let worker = KafkaBatchWorker::new(
             &config,
             location_repo.clone(),
-            postgres.clone(),
+            metadata_repo.clone(),
             redis.clone(),
         )?;
         let rx = shutdown_rx.clone();
@@ -97,13 +113,13 @@ async fn main() -> Result<()> {
     // Start HTTPS-only Axum Server when mode is All or Ingest
     if matches!(config.run_mode, RunMode::All | RunMode::Ingest) {
         let producer = KafkaLocationProducer::new(&config)?;
-        let geocoder = LazyGeocodeService::new(&config, postgres.clone(), redis.clone())?;
+        let geocoder = LazyGeocodeService::new(&config, metadata_repo.clone(), redis.clone())?;
 
         let state = AppState {
             config: config.clone(),
             producer,
             location_repo,
-            postgres,
+            metadata_repo,
             redis,
             geocoder,
         };

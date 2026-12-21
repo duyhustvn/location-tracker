@@ -14,14 +14,15 @@ const MAX_BATCH_POINTS: usize = 500;
 
 pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
     let ch_ok = state.location_repo.ping().await.is_ok();
-    let pg_ok = state.postgres.ping().await.is_ok();
+    let meta_ok = state.metadata_repo.ping().await.is_ok();
+    let meta_backend = state.metadata_repo.backend_name();
     let redis_ok = state.redis.ping().await.is_ok();
     let producer = state.producer.clone();
     let kafka_ok = tokio::task::spawn_blocking(move || producer.ping().is_ok())
         .await
         .unwrap_or(false);
 
-    let all_ok = ch_ok && pg_ok && redis_ok && kafka_ok;
+    let all_ok = ch_ok && meta_ok && redis_ok && kafka_ok;
     let status = if all_ok {
         StatusCode::OK
     } else {
@@ -33,10 +34,11 @@ pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
         Json(json!({
             "status": if all_ok { "ok" } else { "degraded" },
             "https": true,
+            "metadata_db_backend": meta_backend,
             "components": {
                 "kafka": kafka_ok,
                 "clickhouse": ch_ok,
-                "postgres_postgis": pg_ok,
+                "metadata_db": meta_ok,
                 "redis": redis_ok
             }
         })),

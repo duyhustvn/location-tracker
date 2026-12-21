@@ -10,7 +10,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TILES_DIR="${SCRIPT_DIR}/../tiles"
 OUT_FILE="${1:-${TILES_DIR}/vietnam.pmtiles}"
-BBOX="${BBOX:-102.0,8.0,109.7,23.6}"
+# Default bbox covers Vietnam mainland + East Sea + Hoang Sa & Truong Sa archipelagos
+BBOX="${BBOX:-102.0,6.0,118.0,23.6}"
 
 mkdir -p "$(dirname "${OUT_FILE}")"
 

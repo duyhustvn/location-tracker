@@ -77,6 +77,21 @@ services:
       timeout: 5s
       retries: 10
 
+  mongodb:
+    image: mongo:7
+    container_name: lt_mongodb
+    restart: unless-stopped
+    ports:
+      # Bound to localhost only; defaults to 27018 to avoid clashing with an existing local MongoDB on 27017
+      - "127.0.0.1:${MONGODB_PORT:-27027}:27017"
+    volumes:
+      - mongodb_data:/data/db
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval 'db.runCommand(\"ping\").ok' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
   redis:
     image: redis:7-alpine
     container_name: lt_redis
@@ -154,5 +169,6 @@ volumes:
   kafka_data:
   clickhouse_data:
   postgres_data:
+  mongodb_data:
   redis_data:
   nominatim_data:
