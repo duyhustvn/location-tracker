@@ -56,6 +56,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/admin/logout", post(admin_api::logout))
         .route("/devices", get(admin_api::list_devices))
         .route("/geocode/resolve", post(admin_api::resolve_geocode))
+        .route("/geocode/search", get(admin_api::search_places))
+        .route(
+            "/geocode/reverse-point",
+            get(admin_api::reverse_point_compare),
+        )
         .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024)) // 2 MB max payload
         .layer(RequestDecompressionLayer::new())
         .layer(CompressionLayer::new());

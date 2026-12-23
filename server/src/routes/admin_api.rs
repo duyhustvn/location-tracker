@@ -11,7 +11,7 @@ use crate::auth::{
     ADMIN_COOKIE_NAME, constant_time_eq, create_admin_session_token, verify_admin_session,
 };
 use crate::geocoder::detect_stay_points;
-use crate::models::ResolveGeocodeRequest;
+use crate::models::{ResolveGeocodeRequest, validate_coords};
 use crate::routes::AppState;
 
 #[derive(Deserialize)]
@@ -35,6 +35,20 @@ pub struct LocationHistoryQuery {
     pub limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+pub struct PlaceSearchQuery {
+    pub q: String,
+    pub engine: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+pub struct ReversePointQuery {
+    pub lat: f64,
+    pub lng: f64,
+    pub engine: Option<String>,
+}
+
 pub async fn get_admin_config(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -50,9 +64,17 @@ pub async fn get_admin_config(
 
     let pmtiles_path = crate::routes::resolve_tiles_dir().join("vietnam.pmtiles");
     let pmtiles_available = pmtiles_path.is_file();
-    let geocoder_selfhosted = state.config.nominatim_url.contains("127.0.0.1")
+    let nominatim_selfhosted = state.config.nominatim_url.contains("127.0.0.1")
         || state.config.nominatim_url.contains("localhost")
         || state.config.nominatim_url.contains("nominatim:");
+    let photon_selfhosted = state.config.photon_url.contains("127.0.0.1")
+        || state.config.photon_url.contains("localhost")
+        || state.config.photon_url.contains("photon:");
+    let geocoder_selfhosted = match state.geocoder.provider_name() {
+        "photon" => photon_selfhosted,
+        "nominatim" => nominatim_selfhosted,
+        _ => false,
+    };
 
     Json(json!({
         "auth_enabled": state.config.auth_enabled,
@@ -63,6 +85,9 @@ pub async fn get_admin_config(
         "metadata_db_backend": state.metadata_repo.backend_name(),
         "geocoder_provider": state.geocoder.provider_name(),
         "geocoder_selfhosted": geocoder_selfhosted,
+        "search_provider": state.config.search_provider,
+        "nominatim_selfhosted": nominatim_selfhosted,
+        "photon_selfhosted": photon_selfhosted,
         "daily_geocode_limit": state.geocoder.daily_limit(),
         "daily_geocode_used": quota_used,
     }))
@@ -237,6 +262,94 @@ pub async fn resolve_geocode(
             "items": items,
             "daily_geocode_used": quota_used,
             "daily_geocode_limit": state.geocoder.daily_limit(),
+        })),
+    )
+        .into_response()
+}
+
+pub async fn search_places(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<PlaceSearchQuery>,
+) -> impl IntoResponse {
+    if let Err(code) = verify_admin_session(&headers, &state.config) {
+        return (code, Json(json!({ "error": "Unauthorized" }))).into_response();
+    }
+
+    let query = q.q.trim();
+    if query.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Query parameter 'q' cannot be empty" })),
+        )
+            .into_response();
+    }
+
+    let engine = match q
+        .engine
+        .as_deref()
+        .unwrap_or(state.config.search_provider.as_str())
+        .to_lowercase()
+        .as_str()
+    {
+        "nominatim" => "nominatim",
+        "photon" => "photon",
+        _ => "both",
+    };
+    let limit = q.limit.unwrap_or(5).clamp(1, 10);
+
+    let (nominatim, photon) = state.geocoder.search_with_engine(engine, query, limit).await;
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "query": query,
+            "engine": engine,
+            "nominatim": nominatim,
+            "photon": photon,
+        })),
+    )
+        .into_response()
+}
+
+pub async fn reverse_point_compare(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ReversePointQuery>,
+) -> impl IntoResponse {
+    if let Err(code) = verify_admin_session(&headers, &state.config) {
+        return (code, Json(json!({ "error": "Unauthorized" }))).into_response();
+    }
+
+    if let Err(msg) = validate_coords(q.lat, q.lng) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+    }
+
+    let engine = match q
+        .engine
+        .as_deref()
+        .unwrap_or("both")
+        .to_lowercase()
+        .as_str()
+    {
+        "nominatim" => "nominatim",
+        "photon" => "photon",
+        _ => "both",
+    };
+
+    let (nominatim, photon) = state
+        .geocoder
+        .compare_reverse_point(engine, q.lat, q.lng)
+        .await;
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "latitude": q.lat,
+            "longitude": q.lng,
+            "engine": engine,
+            "nominatim": nominatim,
+            "photon": photon,
         })),
     )
         .into_response()

@@ -1,7 +1,7 @@
 # Thiết kế Tổng thể Kiến trúc Hệ thống — Location Tracker (HLD)
 
-- **Phiên bản**: `v3.0` *(100% Self-Hosted Stack · MongoDB Metadata & Spatial Cache — Scale 400k → >1.000.000 thiết bị)*
-- **Ngày cập nhật**: `2026-12-22`
+- **Phiên bản**: `v3.1` *(100% Self-Hosted Stack · MongoDB Metadata & Spatial Cache · Hybrid Nominatim + Photon Geocoding — Scale 400k → >1.000.000 thiết bị)*
+- **Ngày cập nhật**: `2026-12-23`
 - **Tài liệu đi kèm**: Thiết kế chi tiết (module, schema, API, Redis keys, bảo mật, vận hành & backlog tối ưu) xem tại [DETAILED_DESIGN.md](./DETAILED_DESIGN.md).
 
 ---
@@ -57,8 +57,9 @@ flowchart LR
         Redis[("Redis (allkeys-lru)\nHot State + L1 Geocode\nLock + Daily Quota")]
     end
 
-    subgraph Geo["Self-Hosted Geocoding"]
-        Nom["Nominatim 5.3 (VN)\n127.0.0.1:8080 ($0, ODbL)"]
+    subgraph Geo["Self-Hosted Geocoding (Hybrid)"]
+        Nom["Nominatim 5.3 (VN)\n127.0.0.1:8080 · Reverse ($0, ODbL)"]
+        Pho["Photon 0.7.4 (VN)\n127.0.0.1:2322 · Forward Search ($0)"]
     end
 
     App -- "HTTPS POST (Gzip)" --> Ingest
@@ -73,7 +74,8 @@ flowchart LR
     Query -- "Hot state (<1ms)" --> Redis
     Query -- "History scan" --> CH
     Query -- "L1 -> L2a -> L2b Cache" --> Mongo
-    Query -. "L3 Lazy On-Demand" .-> Nom
+    Query -. "L3 Reverse On-Demand" .-> Nom
+    Query -. "Forward Place Search" .-> Pho
 ```
 
 ---
@@ -101,10 +103,13 @@ flowchart LR
 | **ADR-04** | **MongoDB 7 làm Metadata & L2 Spatial Cache** | Dữ liệu `devices` & `geocode_cache` phẳng, không cần `JOIN`; MongoDB có **`2dsphere` (`$nearSphere`)** ăn thẳng index và **TTL index tự dọn cache hết hạn**. | Đổi lại WiredTiger tốn RAM nền cao hơn Postgres (~170 MiB vs ~25 MiB idle). Vẫn giữ backend PostgreSQL/PostGIS tùy chọn qua `MetadataRepository` + `--migrate`. |
 | **ADR-05** | **Redis (`allkeys-lru`) làm Hot State & L1 Cache** | Gánh trạng thái nóng 1M thiết bị trong ~600 MB RAM (`<1ms`), giữ singleflight lock & quota ngày. | Tự đẩy các ô địa chỉ ít dùng khỏi RAM; dữ liệu gốc vẫn nằm ở MongoDB L2. |
 | **ADR-06** | **100% Self-Hosted Map (PMTiles) & Geocoding (Nominatim)** | `$0` chi phí bản quyền, hợp pháp lưu cache vĩnh viễn theo giấy phép **ODbL**. MapLibre GL fallback tự động sang Leaflet 2D Canvas. | Số nhà/POI của OSM tại VN ít hơn Google; có thể bổ sung chiến lược Hybrid Google cho Stay-points nếu cần. |
+| **ADR-07** | **Hybrid Geocoding: Photon (Forward Search) + Nominatim (Reverse)** | Đo thực tế trên `DEMO` (§5.3): **Photon nhanh hơn 4×–10×** khi tìm kiếm xuôi và bắt tốt tiếng Việt không dấu/POI (`Ho Guom`, `Landmark 72`); **Nominatim chi tiết hơn hẳn** khi tra ngược (số nhà, ngõ, tổ dân phố, mã bưu chính, phường mới). | Hai engine được trừu tượng qua trait `PlaceSearchProvider` & `GeocoderProvider`, có chế độ so sánh song song trên UI; Photon chỉ tốn thêm **~454 MiB RAM** và **252 MB** đĩa. |
 
 ---
 
 ## 5. Kết quả Kiểm chứng Thực tế trên Server `DEMO`
+
+### 5.1. Hiệu quả Cache & Độ lệch GPS (`2.584` điểm thực tế)
 
 Đo đạc trên server `DEMO` (`79.137.64.34`) với **2.584 điểm GPS thực tế** từ thiết bị Android (`SM_S711B`). Chi tiết tại [analytics_report.md](./analytics_report.md).
 
@@ -118,8 +123,67 @@ flowchart LR
 | Tỉ lệ tiết kiệm gọi API | **99,85%** | Quy đổi Google API: `$12.92` → `$0.02` (và **`$0.00`** với Nominatim) |
 
 - **Độ lệch GPS đứng yên (`speed ≤ 0.5 m/s`)**: trong nhà cao tầng (`w7epx4`) TB **7,11m** / **p95 = 15,31m**; ngoài trời thoáng (`w7eprk`) TB **1,85m** / **p95 = 3,52m** → cấu hình mặc định `GEOCODE_RADIUS_METERS=20` bám sát thực tế.
-- **Tài nguyên Self-hosted**: `vietnam.pmtiles` **896 MB** (phục vụ HTTP/2 `206` trực tiếp từ Rust); `lt_nominatim` **9,70 GB** volume sau index.
-- **Trạng thái Metadata DB**: Phép đo 2.584 điểm trên thực hiện khi còn chạy PostgreSQL/PostGIS; ngày **`21/12/2026`**, `DEMO` đã chuyển chính thức sang **MongoDB 7** (`METADATA_DB_BACKEND=mongodb`; chất lượng địa chỉ trả về không đổi). Đo nhanh RAM: `lt_mongodb` **~169,5 MiB**, `lt_postgres` (idle) **~25,3 MiB**, `lt_server` **~16,7 MiB**.
+- **Tài nguyên Self-hosted**: `vietnam.pmtiles` **896 MB – 1,2 GB** (phục vụ HTTP/2 `206` trực tiếp từ Rust); `lt_nominatim` **9,70 GB** volume sau index; `lt_photon` **252 MB** index Việt Nam.
+
+### 5.2. Benchmark Metadata DB: PostgreSQL/PostGIS vs MongoDB 7 (`2026-12-21`)
+
+Chạy đối đầu trực tiếp trên **`4.536` điểm GPS thật** trên `DEMO` (`android-samsung`: `2.584` điểm / `47` geohash-8; `android-59779e8b`: `1.952` điểm / `36` geohash-8 → tổng **`72` ô `geohash-8` duy nhất**). Hai DB cùng xuất phát từ `13` bản ghi `geocode_cache` giống hệt nhau sau lệnh `--migrate pg-to-mongo` (`~44 ms`) và **xóa sạch Redis L1 (`geo:addr:*`) trước mỗi lượt đo**.
+
+| Bài kiểm tra | PostgreSQL + PostGIS | MongoDB 7 (`2dsphere`) | Nhận xét |
+| :--- | ---: | ---: | :--- |
+| Chất lượng địa chỉ (72 ô thật) | 30 hit / 42 Nominatim | 30 hit / 42 Nominatim | **Khớp 72/72 (100%)** |
+| Truy vấn không gian L2b 20m (25 điểm dịch ~13m) | 21/25 hit · avg **13,62 ms** (p95: 13,97 ms) | 21/25 hit · avg **14,31 ms** (p95: 16,12 ms) | **Khớp 21/21 (100%)**; PostGIS nhanh hơn ~5% |
+| Batch lookup L2a exact (72 geohash, 10 lượt) | avg **24,41 ms** (p95: 28,60 ms) | avg **21,72 ms** (p95: 23,14 ms) | MongoDB nhanh hơn ~11% |
+| Tải lịch sử `android-samsung` (2.584 điểm, 10 lượt) | avg **43,09 ms** (p95: 47,27 ms) | avg **42,43 ms** (p95: 44,79 ms) | Ngang nhau (~42–43 ms) |
+| Tải lịch sử `android-59779e8b` (1.952 điểm, 10 lượt) | avg **34,32 ms** (p95: 38,15 ms) | avg **33,87 ms** (p95: 34,48 ms) | Ngang nhau (~34 ms) |
+| `GET /api/v1/devices` (20 lượt) | avg **3,20 ms** (p95: 4,04 ms) | avg **3,29 ms** (p95: 3,59 ms) | Ngang nhau (~3 ms) |
+| Cold resolve 72 ô (gồm 42 call Nominatim) | 964,08 ms | 947,82 ms | Thời gian chủ yếu ở L3 (~22 ms/điểm) |
+| RAM container (`docker stats` lúc test) | **26,4 MiB** | **75,4 MiB** *(tăng ~169,5 MiB khi cache nóng)* | PostgreSQL nhẹ RAM hơn ~2,8×–6× |
+| Dung lượng cache (55 bản ghi + index) | 88 KB (DB 15 MB) | 148 KB (DB 60 KB) | Cả hai đều rất gọn |
+
+> **Sở cứ chọn giải pháp (ADR-04)**: Độ trễ và độ chính xác địa chỉ giữa 2 DB gần như tương đương (0 sai khác text vì dùng chung L3 Nominatim; sai số cầu vs ellipsoid WGS84 ở bán kính 20m không làm lệch ô nào). **MongoDB 7** được chọn mặc định vì có **TTL index tự dọn `expires_at`** và dễ shard ngang khi scale >1M user; **PostgreSQL/PostGIS** vẫn được giữ nguyên qua `MetadataRepository` + `--migrate` cho trường hợp ưu tiên tiết kiệm RAM hoặc cần phân tích GIS đa giác (geofence).
+
+### 5.3. Benchmark Search & Geocoding: Nominatim 5.3 vs Photon 0.7.4 (`2026-12-23`)
+
+Chạy song song trực tiếp qua API `GET /api/v1/geocode/search?engine=both` và `GET /api/v1/geocode/reverse-point?engine=both` trên `DEMO` với cùng mạng nội bộ `127.0.0.1` (`lt_nominatim`: `IMPORT_STYLE=address`, index VN mới; `lt_photon`: `photon-0.7.4.jar`, extract `photon-db-vn-250720` ~252 MB).
+
+**A. Tìm kiếm xuôi (Forward Search — gõ tên → tọa độ)**
+
+| Từ khóa test | Nominatim (`127.0.0.1:8080`) | Photon (`127.0.0.1:2322`) | Đánh giá |
+| :--- | :--- | :--- | :--- |
+| **`Ho Guom`** *(không dấu)* | `23,6 ms` · Trả nhầm *Cty TNHH Nông nghiệp CNC Hồ Gươm Bắc Ninh* | **`17,9 ms`** · *Hồ Hoàn Kiếm, Hoàn Kiếm, Hà Nội, Việt Nam* | **Photon đúng** |
+| **`Landmark 72`** *(POI)* | `51,1 ms` · Trả nhầm *PetroVietnam Landmark (TP.HCM)* | **`15,5 ms`** · *Landmark72, E6, Đường Phạm Hùng, Hà Nội* | **Photon đúng & nhanh hơn 3,3×** |
+| **`Hồ Hoàn Kiếm`** | `128,1 ms` · *Phố Hồ Hoàn Kiếm, TDP Hàng Bạc 1, P. Hoàn Kiếm* | **`30,7 ms`** · *Hồ Hoàn Kiếm, Hoàn Kiếm, Hà Nội* | **Photon nhanh hơn 4,2×** |
+| **`Pham Hung Ha Noi`** | `63,3 ms` · *Đường Phạm Hùng, TDP 16, P. Cầu Giấy, Hà Nội* | **`49,1 ms`** · *Bảo tàng Hà Nội, Đường Phạm Hùng, Hà Nội* | Cả 2 hợp lệ |
+| **`Phạm Hù`** *(gõ dở / prefix)* | `209,2 ms` | **`24,7 ms`** | **Photon nhanh hơn 8,5×** |
+| **`Nguyen Quy Duc`** | `194,4 ms` | **`19,7 ms`** | **Photon nhanh hơn 9,9×** |
+| **`Tran Duy Hung`** | `125,5 ms` | **`20,7 ms`** | **Photon nhanh hơn 6,1×** |
+| **`Khuất Duy Tiến`** / **`Khuat Duy Tien`** | `26,2 ms` / `25,6 ms` *(trả Gia Lai do thiếu bias)* | `40,9 ms` / `24,8 ms` *(trả Pleiku do thiếu bias)* | Cần thêm `location bias` về Hà Nội/VN |
+| **`Lương Thế Vinh`** | `166,1 ms` | **`27,1 ms`** | **Photon nhanh hơn 6,1×** |
+| **`Keangnam`** | `4,2 ms` · `0` kết quả | `31,7 ms` · `0` kết quả | OSM lưu tên *Landmark72* (không có alias *Keangnam*) |
+| **`21.016982, 105.784186`** | **`0,0 ms`** *(parse trực tiếp)* | **`0,0 ms`** *(parse trực tiếp)* | Không gọi engine ngoài |
+
+**B. Tra ngược (Reverse Geocode — tọa độ GPS thật → địa chỉ text)**
+
+| Điểm tọa độ | Nominatim (`127.0.0.1:8080`) | Photon (`127.0.0.1:2322`) | Đánh giá |
+| :--- | :--- | :--- | :--- |
+| **Hồ Gươm** `(21.028511, 105.854165)` | **`101,2 ms`** · *79, Phố Đinh Tiên Hoàng, TDP Tràng Tiền, P. Hoàn Kiếm, Hà Nội, 10140* | `12,0 ms` · Chỉ ra *Hà Nội, Việt Nam* | **Nominatim chi tiết hơn hẳn** |
+| **Ngõ 137 Khuất Duy Tiến** `(20.999443, 105.796461)` | **`25,3 ms`** · *143, Ngõ 137 Đường Khuất Duy Tiến, P. Đại Mỗ, Hà Nội, 12010* | `14,2 ms` · *143, Khuất Duy Tiến, Thanh Xuân Bắc, Thanh Xuân, Hà Nội* | **Nominatim có ngõ, mã bưu chính & phường mới** |
+| **Ngõ 67B Lương Thế Vinh** `(20.989026, 105.797360)` | **`18,6 ms`** · *Ngõ 67B Lương Thế Vinh, Phùng Khoang, P. Đại Mỗ, Hà Nội, 12010* | `12,8 ms` · *Ngõ 67B Lương Thế Vinh, Tân Triều, Hà Nội* | **Nominatim chi tiết hơn** |
+| **Landmark72** `(21.016982, 105.784186)` | `57,6 ms` · *E6, Đường Phạm Hùng, TDP 9, P. Yên Hòa, Hà Nội, 11312* | **`68,0 ms`** · *Cadilas Landmark72 Royal Residence, E6, Đường Phạm Hùng, Hà Nội* | Photon giữ tên tòa nhà; Nominatim có TDP & mã bưu chính |
+
+**C. Tài nguyên thực tế (`docker stats` trên `DEMO`)**
+
+| Container | RAM đang dùng | CPU | Dung lượng đĩa |
+| :--- | ---: | ---: | ---: |
+| **`lt_nominatim`** *(Nominatim 5.3 VN)* | **796,4 MiB** | `1,99%` | ~9,70 GB |
+| **`lt_photon`** *(Photon 0.7.4 VN, ES 5.6)* | **454,4 MiB** | `0,60%` | **252 MB** |
+| **`lt_server`** *(Rust Axum)* | **5,18 MiB** | `0,26%` | — |
+
+> **Sở cứ chọn giải pháp (ADR-07)**: **Kết hợp cả hai (Hybrid)** mang lại trải nghiệm tốt nhất với chi phí tài nguyên tăng rất ít (`+454 MiB RAM`, `+252 MB đĩa`):
+> - **Tìm kiếm xuôi / gợi ý gõ phím trên bản đồ**: dùng **Photon** (nhanh hơn **4×–10×**, chịu tốt không dấu & gõ dở, trả đúng POI).
+> - **Reverse Geocode lịch sử GPS (L3 cache miss)**: giữ **Nominatim** (đủ số nhà, ngõ, tổ dân phố, mã bưu chính và tên phường mới cập nhật).
+> - *Cải tiến tiếp theo nếu cần*: truyền tọa độ tâm bản đồ hiện tại (`lat`/`lon` bias) khi tìm kiếm để ưu tiên kết quả gần vùng đang xem; cân nhắc tự build index **Photon 1.x (OpenSearch)** trực tiếp từ PostgreSQL của `lt_nominatim` khi muốn đồng bộ địa giới hành chính mới nhất cho cả Photon.
 
 ---
 
@@ -154,6 +218,6 @@ flowchart LR
 
 ## 7. Lộ trình Mở rộng (Scaling Roadmap)
 
-1. **Giai đoạn 1 (< 50k user — Hiện tại)**: 1 node Docker Compose (`RUN_MODE=all`) chạy trọn gói 6 container chính (`lt_server`, `lt_kafka`, `lt_clickhouse`, `lt_mongodb`, `lt_redis`, `lt_nominatim`).
+1. **Giai đoạn 1 (< 50k user — Hiện tại)**: 1 node Docker Compose (`RUN_MODE=all`) chạy trọn gói 6 container chính (`lt_server`, `lt_kafka`, `lt_clickhouse`, `lt_mongodb`, `lt_redis`, `lt_nominatim`) + tùy chọn `lt_photon` (`--profile photon`, ~454 MiB RAM, 252 MB đĩa) cho tìm kiếm địa điểm tốc độ cao.
 2. **Giai đoạn 2 (50k – 400k user)**: Tách `lt_server` thành cụm `ingest` (sau LB) + `worker` (tăng Kafka lên 12–24 partitions); tách riêng ClickHouse NVMe; bật Redis Sentinel & MongoDB Replica Set.
 3. **Giai đoạn 3 (> 1 triệu user)**: Kafka 3 brokers (`RF=3`, 24–48 partitions); ClickHouse Sharded + Replicated + S3 Tiered Storage; scale thêm replica Nominatim/Photon; cân nhắc tách riêng deployment `admin-read` khỏi `device-ingest` nếu lượng Admin lớn.

@@ -197,12 +197,14 @@ Database mặc định: `location_tracker`.
 | `GET` | `/api/v1/health` | Public | — | `200` (hoặc `503` degraded): `{ status, https, metadata_db_backend, components: { kafka, clickhouse, metadata_db, redis } }` |
 | `POST` | `/api/v1/locations` | Device Bearer | `{ device_id (<=128), device_name?, latitude, longitude, accuracy?, altitude?, speed?, heading?, battery_level? (-1), recorded_at? }` | `202` `{ status: "queued", accepted: 1 }` · `400` invalid · `401` · `503` + `Retry-After: 5` |
 | `POST` | `/api/v1/locations/batch` | Device Bearer | `{ device_id, device_name?, points: [1..500] }` (hỗ trợ `Content-Encoding: gzip`, max 2 MB) | `202` `{ status: "queued", accepted: N }` · `400` · `401` · `503` + `Retry-After: 5` |
-| `GET` | `/api/v1/admin/config` | Public (ẩn key nếu chưa auth) | — | `200` `{ auth_enabled, authenticated, google_maps_api_key, pmtiles_available, pmtiles_url, metadata_db_backend, geocoder_provider, geocoder_selfhosted, daily_geocode_limit, daily_geocode_used }` |
+| `GET` | `/api/v1/admin/config` | Public (ẩn key nếu chưa auth) | — | `200` `{ auth_enabled, authenticated, google_maps_api_key, pmtiles_available, pmtiles_url, metadata_db_backend, geocoder_provider, geocoder_selfhosted, search_provider, nominatim_selfhosted, photon_selfhosted, daily_geocode_limit, daily_geocode_used }` |
 | `POST` | `/api/v1/admin/login` | Public | `{ username, password }` | `200` + `Set-Cookie: lt_admin_session=...; HttpOnly; Secure; SameSite=Strict; Max-Age=86400` · `401` |
 | `POST` | `/api/v1/admin/logout` | Public | — | `200` xóa cookie (`Max-Age=0`) |
 | `GET` | `/api/v1/devices` | Admin Cookie | `?search=&limit=100(1..500)&offset=0` | `200` `{ count, devices: [...] }` (đã làm giàu từ Redis) |
 | `GET` | `/api/v1/locations` | Admin Cookie | `?device_id=&from=now-24h&to=now&limit=5000` | `200` `{ device_id, from, to, count, points, stay_points, daily_geocode_used, daily_geocode_limit }` |
 | `POST` | `/api/v1/geocode/resolve` | Admin Cookie | `{ points: [{ latitude, longitude, geohash? }] }` (tối đa 100 điểm) | `200` `{ provider, items: [{ geohash, address, provider, cache_hit, quota_exceeded }], daily_geocode_used, daily_geocode_limit }` |
+| `GET` | `/api/v1/geocode/search` | Admin Cookie | `?q=&engine=both\|nominatim\|photon&limit=5` | `200` `{ query, engine, nominatim?, photon? }` (tìm xuôi song song kèm `elapsed_ms`; hỗ trợ dán thẳng `lat, lng`) |
+| `GET` | `/api/v1/geocode/reverse-point` | Admin Cookie | `?lat=&lng=&engine=both\|nominatim\|photon` | `200` `{ latitude, longitude, engine, nominatim?, photon? }` (tra ngược so sánh trực tiếp, không ghi đè cache) |
 | `GET` | `/tiles/vietnam.pmtiles` | Public | `Range: bytes=...` | `206 Partial Content` (không nén Gzip) |
 
 ---
@@ -246,6 +248,7 @@ Database mặc định: `location_tracker`.
 | `mongodb` | `lt_mongodb` | `127.0.0.1:27027` *(env `MONGODB_PORT`)* | `27017` | Nội bộ |
 | `redis` | `lt_redis` | `127.0.0.1:6379` | `6379` | Nội bộ |
 | `nominatim` | `lt_nominatim` | `127.0.0.1:8080` | `8080` | Nội bộ |
+| `photon` *(tùy chọn, `--profile photon`)* | `lt_photon` | `127.0.0.1:2322` | `2322` | Nội bộ (Forward Search Việt Nam, ~454 MiB RAM, 252 MB đĩa) |
 | `postgres` *(tùy chọn)* | `lt_postgres` | `127.0.0.1:5432` | `5432` | Nội bộ (không dùng khi chọn MongoDB) |
 
 ---
@@ -260,7 +263,7 @@ Database mặc định: `location_tracker`.
 | ClickHouse | `CLICKHOUSE_URL`, `CLICKHOUSE_DB`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD` | `http://127.0.0.1:8123`, `location_tracker` | Giao diện HTTP |
 | Metadata DB | `METADATA_DB_BACKEND`, `MONGODB_URL`, `MONGODB_DB`, `DATABASE_URL` | `mongodb` (trên `DEMO`), `mongodb://127.0.0.1:27027` | Fallback mặc định nếu bỏ trống vẫn là `postgres`; cần đặt rõ `mongodb` |
 | Redis | `REDIS_URL` | `redis://127.0.0.1:6379` | `maxmemory 512mb`, `allkeys-lru`, `appendonly yes` |
-| Geocoder | `GEOCODER_PROVIDER`, `NOMINATIM_URL`, `GOOGLE_MAPS_API_KEY`, `DAILY_GEOCODE_LIMIT`, `GEOCODE_CACHE_TTL_DAYS`, `GEOCODE_RADIUS_METERS`, `GEOCODE_RATE_LIMIT_PER_SEC` | `nominatim`, `2000`, `30`, `20.0`, `5` | Với self-hosted Nominatim có thể đặt `GEOCODE_CACHE_TTL_DAYS=0` (lưu vĩnh viễn) |
+| Geocoder & Search | `GEOCODER_PROVIDER`, `SEARCH_PROVIDER`, `NOMINATIM_URL`, `PHOTON_URL`, `GOOGLE_MAPS_API_KEY`, `DAILY_GEOCODE_LIMIT`, `GEOCODE_CACHE_TTL_DAYS`, `GEOCODE_RADIUS_METERS`, `GEOCODE_RATE_LIMIT_PER_SEC` | `nominatim`, `both`, `http://127.0.0.1:8080`, `http://127.0.0.1:2322`, `2000`, `30`, `20.0`, `5` | Với self-hosted Nominatim có thể đặt `GEOCODE_CACHE_TTL_DAYS=0` (lưu vĩnh viễn); benchmark đối đầu xem [ARCHITECTURE.md §5.2 & §5.3](./ARCHITECTURE.md) |
 
 ---
 

@@ -189,6 +189,78 @@ pub struct ResolvedAddressItem {
     pub quota_exceeded: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchResultItem {
+    pub display_name: String,
+    pub name: Option<String>,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub category: Option<String>,
+    pub address_type: Option<String>,
+    pub provider: String,
+    /// Bounding box formatted as [min_lng, min_lat, max_lng, max_lat]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extent: Option<[f64; 4]>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchEngineResult {
+    pub provider: String,
+    pub elapsed_ms: f64,
+    pub count: usize,
+    pub results: Vec<SearchResultItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl SearchEngineResult {
+    pub fn clone_for_provider(&self, provider: &str) -> Self {
+        Self {
+            provider: provider.to_string(),
+            elapsed_ms: self.elapsed_ms,
+            count: self.count,
+            results: self.results.clone(),
+            error: self.error.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReverseEngineResult {
+    pub provider: String,
+    pub elapsed_ms: f64,
+    pub address: Option<String>,
+    pub street: Option<String>,
+    pub ward: Option<String>,
+    pub district: Option<String>,
+    pub city: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Parses direct coordinate inputs such as `"21.017068, 105.783863"` or `"21.017068 105.783863"`.
+pub fn parse_lat_lng_query(input: &str) -> Option<(f64, f64)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = if trimmed.contains(',') {
+        trimmed.split(',').map(str::trim).collect()
+    } else {
+        trimmed.split_whitespace().collect()
+    };
+    if parts.len() != 2 {
+        return None;
+    }
+    let lat = parts[0].parse::<f64>().ok()?;
+    let lng = parts[1].parse::<f64>().ok()?;
+    if validate_coords(lat, lng).is_ok() {
+        Some((lat, lng))
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StayPoint {
     pub start_index: usize,
@@ -225,5 +297,13 @@ mod tests {
     fn haversine_accuracy() {
         let d = haversine_meters(21.0285, 105.8542, 21.0285, 105.8552);
         assert!(d > 95.0 && d < 115.0);
+    }
+
+    #[test]
+    fn parses_coordinate_search_queries() {
+        assert_eq!(parse_lat_lng_query("21.017068, 105.783863"), Some((21.017068, 105.783863)));
+        assert_eq!(parse_lat_lng_query("21.017068 105.783863"), Some((21.017068, 105.783863)));
+        assert_eq!(parse_lat_lng_query("Keangnam Hanoi"), None);
+        assert_eq!(parse_lat_lng_query("95.0, 105.0"), None);
     }
 }

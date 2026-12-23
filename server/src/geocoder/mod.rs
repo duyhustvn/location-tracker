@@ -1,5 +1,6 @@
 pub mod google;
 pub mod nominatim;
+pub mod photon;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -12,8 +13,9 @@ use tracing::warn;
 
 use crate::config::{AppConfig, GeocoderProviderKind};
 use crate::models::{
-    GeocodeEntry, GeocodePointQuery, LocationHistoryRow, ResolvedAddressItem, StayPoint,
-    compute_geohash8, haversine_meters,
+    GeocodeEntry, GeocodePointQuery, LocationHistoryRow, ResolvedAddressItem, ReverseEngineResult,
+    SearchEngineResult, SearchResultItem, StayPoint, compute_geohash8, haversine_meters,
+    parse_lat_lng_query,
 };
 use crate::storage::{MetadataRepository, redis::RedisStore};
 
@@ -23,18 +25,31 @@ pub trait GeocoderProvider: Send + Sync {
     async fn reverse_geocode(&self, lat: f64, lng: f64, geohash: &str) -> Result<GeocodeEntry>;
 }
 
+#[async_trait]
+pub trait PlaceSearchProvider: Send + Sync {
+    fn name(&self) -> &'static str;
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResultItem>>;
+}
+
 /// Multi-tier Lazy Reverse Geocoding Service:
 /// L1: Redis MGET (`geo:addr:<geohash_8>`)
-/// L2a: PostgreSQL exact geohash batch lookup
-/// L2b: PostGIS spatial radius lookup (`ST_DWithin(20m)`) to eliminate cell-boundary misses
-/// L3: External Provider (Google Geocoding API or OSM/Nominatim) with:
+/// L2a: Metadata DB exact geohash batch lookup (Postgres or MongoDB)
+/// L2b: Spatial radius lookup (20m) to eliminate cell-boundary misses
+/// L3: External Provider (Google, Nominatim, or Photon) with:
 ///     - Redis SETNX singleflight lock
 ///     - Daily quota cap (`DAILY_GEOCODE_LIMIT`)
 ///     - Rate limiter (`GEOCODE_RATE_LIMIT_PER_SEC`)
 ///     - Negative caching for ZERO_RESULTS
+///
+/// Also exposes dual forward search & side-by-side reverse comparison
+/// between Nominatim and Photon for direct evaluation.
 #[derive(Clone)]
 pub struct LazyGeocodeService {
     provider: Arc<dyn GeocoderProvider>,
+    nominatim_search: Arc<dyn PlaceSearchProvider>,
+    photon_search: Arc<dyn PlaceSearchProvider>,
+    nominatim_reverse: Arc<dyn GeocoderProvider>,
+    photon_reverse: Arc<dyn GeocoderProvider>,
     metadata_repo: Arc<dyn MetadataRepository>,
     redis: RedisStore,
     daily_limit: i64,
@@ -50,13 +65,17 @@ impl LazyGeocodeService {
         metadata_repo: Arc<dyn MetadataRepository>,
         redis: RedisStore,
     ) -> Result<Self> {
+        let nominatim_client = Arc::new(nominatim::NominatimGeocoder::new(
+            config.nominatim_url.clone(),
+        )?);
+        let photon_client = Arc::new(photon::PhotonGeocoder::new(config.photon_url.clone())?);
+
         let provider: Arc<dyn GeocoderProvider> = match config.geocoder_provider {
             GeocoderProviderKind::Google if !config.google_maps_api_key.is_empty() => {
                 Arc::new(google::GoogleGeocoder::new(config.google_maps_api_key.clone())?)
             }
-            _ => Arc::new(nominatim::NominatimGeocoder::new(
-                config.nominatim_url.clone(),
-            )?),
+            GeocoderProviderKind::Photon => photon_client.clone(),
+            _ => nominatim_client.clone(),
         };
 
         let rps = config.geocode_rate_limit_per_sec.max(1);
@@ -64,6 +83,10 @@ impl LazyGeocodeService {
 
         Ok(Self {
             provider,
+            nominatim_search: nominatim_client.clone(),
+            photon_search: photon_client.clone(),
+            nominatim_reverse: nominatim_client,
+            photon_reverse: photon_client,
             metadata_repo,
             redis,
             daily_limit: config.daily_geocode_limit,
@@ -72,6 +95,132 @@ impl LazyGeocodeService {
             min_interval,
             last_call: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(10))),
         })
+    }
+
+    pub async fn search_with_engine(
+        &self,
+        engine: &str,
+        query: &str,
+        limit: usize,
+    ) -> (Option<SearchEngineResult>, Option<SearchEngineResult>) {
+        // Direct lat, lng input bypasses external search engines immediately
+        if let Some((lat, lng)) = parse_lat_lng_query(query) {
+            let item = SearchResultItem {
+                display_name: format!("Tọa độ ({lat:.6}, {lng:.6})"),
+                name: Some(format!("{lat:.6}, {lng:.6}")),
+                latitude: lat,
+                longitude: lng,
+                category: Some("coordinates".to_string()),
+                address_type: Some("point".to_string()),
+                provider: "coords".to_string(),
+                extent: None,
+            };
+            let res = SearchEngineResult {
+                provider: "coords".to_string(),
+                elapsed_ms: 0.0,
+                count: 1,
+                results: vec![item],
+                error: None,
+            };
+            return match engine {
+                "photon" => (None, Some(res)),
+                "nominatim" => (Some(res), None),
+                _ => (Some(res.clone_for_provider("nominatim")), Some(res.clone_for_provider("photon"))),
+            };
+        }
+
+        let run_one = |svc: Arc<dyn PlaceSearchProvider>, q: String, lim: usize| async move {
+            let t0 = Instant::now();
+            match svc.search(&q, lim).await {
+                Ok(results) => {
+                    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                    SearchEngineResult {
+                        provider: svc.name().to_string(),
+                        elapsed_ms,
+                        count: results.len(),
+                        results,
+                        error: None,
+                    }
+                }
+                Err(err) => {
+                    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                    warn!(provider = svc.name(), query = %q, "Place search failed: {err:#}");
+                    SearchEngineResult {
+                        provider: svc.name().to_string(),
+                        elapsed_ms,
+                        count: 0,
+                        results: Vec::new(),
+                        error: Some(err.to_string()),
+                    }
+                }
+            }
+        };
+
+        let q = query.to_string();
+        match engine {
+            "nominatim" => (Some(run_one(self.nominatim_search.clone(), q, limit).await), None),
+            "photon" => (None, Some(run_one(self.photon_search.clone(), q, limit).await)),
+            _ => {
+                let (nom, pho) = tokio::join!(
+                    run_one(self.nominatim_search.clone(), q.clone(), limit),
+                    run_one(self.photon_search.clone(), q, limit),
+                );
+                (Some(nom), Some(pho))
+            }
+        }
+    }
+
+    pub async fn compare_reverse_point(
+        &self,
+        engine: &str,
+        lat: f64,
+        lng: f64,
+    ) -> (Option<ReverseEngineResult>, Option<ReverseEngineResult>) {
+        let gh = compute_geohash8(lat, lng);
+        let run_one = |svc: Arc<dyn GeocoderProvider>, gh: String| async move {
+            let t0 = Instant::now();
+            match svc.reverse_geocode(lat, lng, &gh).await {
+                Ok(entry) => {
+                    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                    ReverseEngineResult {
+                        provider: svc.name().to_string(),
+                        elapsed_ms,
+                        address: entry.formatted_address,
+                        street: entry.street,
+                        ward: entry.ward,
+                        district: entry.district,
+                        city: entry.city,
+                        error: None,
+                    }
+                }
+                Err(err) => {
+                    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                    warn!(provider = svc.name(), "Compare reverse failed: {err:#}");
+                    ReverseEngineResult {
+                        provider: svc.name().to_string(),
+                        elapsed_ms,
+                        address: None,
+                        street: None,
+                        ward: None,
+                        district: None,
+                        city: None,
+                        error: Some(err.to_string()),
+                    }
+                }
+            }
+        };
+
+        match engine {
+            "nominatim" => (Some(run_one(self.nominatim_reverse.clone(), gh).await), None),
+            "photon" => (None, Some(run_one(self.photon_reverse.clone(), gh).await)),
+            _ => {
+                let (nom, pho) = tokio::join!(
+                    run_one(self.nominatim_reverse.clone(), gh.clone()),
+                    run_one(self.photon_reverse.clone(), gh),
+                );
+                (Some(nom), Some(pho))
+            }
+        }
     }
 
     pub fn provider_name(&self) -> &'static str {

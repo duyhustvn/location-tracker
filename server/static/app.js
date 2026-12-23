@@ -62,6 +62,14 @@
     replayIndex: 0,
     autoRefreshTimer: null,
     selectedRowIdx: -1,
+
+    // Forward Search & Side-by-Side Comparison (Nominatim vs Photon)
+    searchEngine: "both",
+    searchDebounceTimer: null,
+    searchPins: {}, // { nominatim: {lat,lng,label}, photon: {lat,lng,label}, coords: {lat,lng,label} }
+    lfSearchLayer: null,
+    mlSearchMarkers: [],
+    gSearchMarkers: [],
   };
 
   const $ = (id) => document.getElementById(id);
@@ -188,7 +196,11 @@
       state.lfMap.attributionControl.setPrefix(false);
       state.lfLabelLayer = window.L.layerGroup().addTo(state.lfMap);
       state.lfTrackLayer = window.L.layerGroup().addTo(state.lfMap);
-      state.lfPopup = window.L.popup({ maxWidth: 300 });
+      state.lfSearchLayer = window.L.layerGroup().addTo(state.lfMap);
+      state.lfPopup = window.L.popup({ maxWidth: 320 });
+      state.lfMap.on("click", (e) => {
+        openBaseMapLookupPopup(e.latlng.lat, e.latlng.lng);
+      });
     }
 
     if (state.lfBaseLayer) {
@@ -229,6 +241,7 @@
 
     setTimeout(() => state.lfMap && state.lfMap.invalidateSize(), 50);
     renderMapTrack();
+    renderSearchPins();
   }
 
   function clearLeafletOverlays() {
@@ -391,12 +404,21 @@
         attributionControl: true,
       });
       state.mlMap.addControl(new window.maplibregl.NavigationControl(), "top-right");
-      state.mlPopup = new window.maplibregl.Popup({ closeOnClick: true, maxWidth: "300px" });
+      state.mlPopup = new window.maplibregl.Popup({ closeOnClick: true, maxWidth: "320px" });
+
+      state.mlMap.on("click", (e) => {
+        const hitTrack = state.mlMap.getLayer("track-points-layer")
+          ? state.mlMap.queryRenderedFeatures(e.point, { layers: ["track-points-layer"] })
+          : [];
+        if (hitTrack && hitTrack.length > 0) return;
+        openBaseMapLookupPopup(e.lngLat.lat, e.lngLat.lng);
+      });
 
       state.mlMap.on("load", () => {
         ensureMapLibreTrackLayers();
         state.mlReady = true;
         if (state.points.length > 0) renderMapTrack();
+        renderSearchPins();
       });
     } catch {
       const fallback = state.mapEngine === "selfhosted-dark" ? "leaflet-dark" : "leaflet-light";
@@ -626,7 +648,11 @@
       fullscreenControl: true,
     });
     state.gInfoWindow = new google.maps.InfoWindow();
+    state.gMap.addListener("click", (e) => {
+      if (e.latLng) openBaseMapLookupPopup(e.latLng.lat(), e.latLng.lng());
+    });
     if (state.points.length > 0) renderMapTrack();
+    renderSearchPins();
   }
 
   function clearGoogleOverlays() {
@@ -734,6 +760,284 @@
     if (state.mapEngine === "google") renderGoogleTrack();
     else if (isLeafletMode()) renderLeafletTrack();
     else renderMapLibreTrack();
+  }
+
+  // =========================================================================
+  // FORWARD PLACE SEARCH & REVERSE COMPARISON (NOMINATIM vs PHOTON)
+  // =========================================================================
+  function updateSearchHint() {
+    const eng = $("map-search-engine").value;
+    const hint = $("map-search-hint");
+    if (eng === "photon") {
+      hint.textContent = "Photon hỗ trợ gõ gợi ý tự động (debounce 350ms) · Chịu lỗi chính tả & không dấu.";
+    } else if (eng === "nominatim") {
+      hint.textContent = "Nominatim: nhấn Enter để tìm (không gọi liên tục từng phím).";
+    } else {
+      hint.textContent = "Nhấn Enter để so sánh song song Nominatim & Photon · Bấm điểm bất kỳ trên bản đồ để tra ngược.";
+    }
+  }
+
+  function clearSearchPins() {
+    state.searchPins = {};
+    if (state.lfSearchLayer) state.lfSearchLayer.clearLayers();
+    state.mlSearchMarkers.forEach((m) => m.remove());
+    state.mlSearchMarkers = [];
+    state.gSearchMarkers.forEach((m) => m.setMap(null));
+    state.gSearchMarkers = [];
+  }
+
+  function renderSearchPins() {
+    if (state.lfSearchLayer) state.lfSearchLayer.clearLayers();
+    state.mlSearchMarkers.forEach((m) => m.remove());
+    state.mlSearchMarkers = [];
+    state.gSearchMarkers.forEach((m) => m.setMap(null));
+    state.gSearchMarkers = [];
+
+    const entries = Object.entries(state.searchPins);
+    for (const [provider, pin] of entries) {
+      const letter = provider === "photon" ? "P" : provider === "coords" ? "•" : "N";
+      const cls = provider === "photon" ? "photon" : provider === "coords" ? "coords" : "nominatim";
+      const popupHtml = `
+        <div class="iw-box">
+          <div class="iw-title">${escapeHtml(provider.toUpperCase())}</div>
+          <div class="iw-addr">${escapeHtml(pin.label)}</div>
+          <div>Tọa độ: <strong>${pin.lat.toFixed(6)}, ${pin.lng.toFixed(6)}</strong></div>
+        </div>`;
+
+      if (state.mapEngine === "google" && state.gMap && window.google?.maps) {
+        const color = provider === "photon" ? "#d97706" : provider === "coords" ? "#059669" : "#2563eb";
+        const gm = new google.maps.Marker({
+          position: { lat: pin.lat, lng: pin.lng },
+          map: state.gMap,
+          zIndex: 40,
+          label: { text: letter, color: "#fff", fontSize: "10px", fontWeight: "700" },
+          icon: { path: google.maps.SymbolPath.CIRCLE, scale: 11, fillColor: color, fillOpacity: 1, strokeColor: "#fff", strokeWeight: 2 },
+        });
+        gm.addListener("click", () => {
+          state.gInfoWindow.setContent(popupHtml);
+          state.gInfoWindow.open(state.gMap, gm);
+        });
+        state.gSearchMarkers.push(gm);
+      } else if (isLeafletMode() && state.lfMap && state.lfSearchLayer) {
+        const icon = window.L.divIcon({
+          className: "leaflet-div-icon-clean",
+          html: `<div class="search-pin ${cls}"><span>${letter}</span></div>`,
+          iconSize: [24, 24],
+          iconAnchor: [12, 24],
+        });
+        const m = window.L.marker([pin.lat, pin.lng], { icon, zIndexOffset: 450 }).addTo(state.lfSearchLayer);
+        m.bindPopup(popupHtml);
+      } else if (state.mlMap && state.mlReady) {
+        const el = document.createElement("div");
+        el.className = `search-pin ${cls}`;
+        el.innerHTML = `<span>${letter}</span>`;
+        el.style.cursor = "pointer";
+        el.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          state.mlPopup.setLngLat([pin.lng, pin.lat]).setHTML(popupHtml).addTo(state.mlMap);
+        });
+        state.mlSearchMarkers.push(
+          new window.maplibregl.Marker({ element: el, anchor: "bottom" }).setLngLat([pin.lng, pin.lat]).addTo(state.mlMap)
+        );
+      }
+    }
+
+    if (state.searchPins.nominatim && state.searchPins.photon) {
+      const d = haversineMeters(
+        state.searchPins.nominatim.lat,
+        state.searchPins.nominatim.lng,
+        state.searchPins.photon.lat,
+        state.searchPins.photon.lng
+      );
+      setToast(`Khoảng cách giữa ghim Nominatim (N) và Photon (P): ${d.toFixed(1)} m`);
+    }
+  }
+
+  function flyToSearchItem(item) {
+    const providerKey = item.provider === "photon" ? "photon" : item.provider === "coords" ? "coords" : "nominatim";
+    state.searchPins[providerKey] = {
+      lat: item.latitude,
+      lng: item.longitude,
+      label: item.display_name,
+    };
+    renderSearchPins();
+    $("btn-map-search-clear").classList.remove("hidden");
+
+    const hasExtent = Array.isArray(item.extent) && item.extent.length === 4;
+    if (state.mapEngine === "google" && state.gMap && window.google?.maps) {
+      if (hasExtent) {
+        const [minLng, minLat, maxLng, maxLat] = item.extent;
+        if (Math.abs(maxLat - minLat) > 0.001 || Math.abs(maxLng - minLng) > 0.001) {
+          state.gMap.fitBounds({ south: minLat, west: minLng, north: maxLat, east: maxLng });
+        } else {
+          state.gMap.setCenter({ lat: item.latitude, lng: item.longitude });
+          state.gMap.setZoom(16);
+        }
+      } else {
+        state.gMap.setCenter({ lat: item.latitude, lng: item.longitude });
+        state.gMap.setZoom(16);
+      }
+    } else if (isLeafletMode() && state.lfMap) {
+      if (hasExtent) {
+        const [minLng, minLat, maxLng, maxLat] = item.extent;
+        if (Math.abs(maxLat - minLat) > 0.001 || Math.abs(maxLng - minLng) > 0.001) {
+          state.lfMap.fitBounds([[minLat, minLng], [maxLat, maxLng]], { padding: [48, 48], maxZoom: 16 });
+        } else {
+          state.lfMap.setView([item.latitude, item.longitude], 16, { animate: true });
+        }
+      } else {
+        state.lfMap.setView([item.latitude, item.longitude], 16, { animate: true });
+      }
+    } else if (state.mlMap) {
+      if (hasExtent) {
+        const [minLng, minLat, maxLng, maxLat] = item.extent;
+        if (Math.abs(maxLat - minLat) > 0.001 || Math.abs(maxLng - minLng) > 0.001) {
+          state.mlMap.fitBounds([[minLng, minLat], [maxLng, maxLat]], { padding: 48, maxZoom: 16, duration: 400 });
+        } else {
+          state.mlMap.flyTo({ center: [item.longitude, item.latitude], zoom: 16, duration: 400 });
+        }
+      } else {
+        state.mlMap.flyTo({ center: [item.longitude, item.latitude], zoom: 16, duration: 400 });
+      }
+    }
+  }
+
+  function renderEngineColumnHtml(label, cls, block) {
+    if (!block) return "";
+    const meta = block.error
+      ? `<span class="search-meta-pill">Lỗi · ${block.elapsed_ms} ms</span>`
+      : `<span class="search-meta-pill">${block.count} kq · ${block.elapsed_ms} ms</span>`;
+    let body = "";
+    if (block.error) {
+      body = `<div class="search-err">${escapeHtml(block.error)}</div>`;
+    } else if (!block.results || block.results.length === 0) {
+      body = `<div class="search-empty">Không tìm thấy kết quả.</div>`;
+    } else {
+      body = block.results
+        .map((it, i) => {
+          const itemCls = it.provider === "photon" ? "search-result-item photon-item" : "search-result-item";
+          const payload = escapeHtml(JSON.stringify(it));
+          return `
+            <button type="button" class="${itemCls}" data-result="${payload}">
+              <span class="search-result-title">${i + 1}. ${escapeHtml(it.display_name)}</span>
+              <span class="search-result-sub">${it.latitude.toFixed(5)}, ${it.longitude.toFixed(5)}${it.address_type ? ` · ${escapeHtml(it.address_type)}` : ""}</span>
+            </button>`;
+        })
+        .join("");
+    }
+    return `
+      <div class="search-engine-col">
+        <div class="search-engine-head">
+          <span class="${cls}">${escapeHtml(label)}</span>
+          ${meta}
+        </div>
+        ${body}
+      </div>`;
+  }
+
+  async function executePlaceSearch() {
+    const q = $("map-search-input").value.trim();
+    const resultsEl = $("map-search-results");
+    if (!q) {
+      resultsEl.classList.add("hidden");
+      return;
+    }
+
+    const engine = $("map-search-engine").value;
+    $("btn-map-search-clear").classList.remove("hidden");
+    resultsEl.classList.remove("hidden");
+    resultsEl.innerHTML = `<div class="search-empty">Đang tra cứu "${escapeHtml(q)}"...</div>`;
+
+    try {
+      const params = new URLSearchParams({ q, engine, limit: "5" });
+      const data = await apiFetch(`/api/v1/geocode/search?${params.toString()}`);
+
+      const nomLabel = state.config?.nominatim_selfhosted ? "Nominatim (Self-host)" : "Nominatim";
+      const phoLabel = state.config?.photon_selfhosted ? "Photon (Self-host)" : "Photon";
+
+      if (engine === "both") {
+        resultsEl.innerHTML = `<div class="search-compare-grid">
+          ${renderEngineColumnHtml(nomLabel, "search-tag-nom", data.nominatim)}
+          ${renderEngineColumnHtml(phoLabel, "search-tag-pho", data.photon)}
+        </div>`;
+      } else if (engine === "photon") {
+        resultsEl.innerHTML = renderEngineColumnHtml(phoLabel, "search-tag-pho", data.photon);
+      } else {
+        resultsEl.innerHTML = renderEngineColumnHtml(nomLabel, "search-tag-nom", data.nominatim);
+      }
+
+      resultsEl.querySelectorAll("button[data-result]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          try {
+            const item = JSON.parse(btn.dataset.result);
+            flyToSearchItem(item);
+            if (engine !== "both") resultsEl.classList.add("hidden");
+          } catch {}
+        });
+      });
+    } catch (err) {
+      resultsEl.innerHTML = `<div class="search-err">Lỗi tìm kiếm: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function openBaseMapLookupPopup(lat, lng) {
+    const popupId = `rev-btn-${Date.now()}`;
+    const resId = `rev-res-${Date.now()}`;
+    const html = `
+      <div class="iw-box">
+        <div class="iw-title">Điểm đã chọn</div>
+        <div>Tọa độ: <strong>${lat.toFixed(6)}, ${lng.toFixed(6)}</strong></div>
+        <button id="${popupId}" class="rev-cmp-btn">So sánh địa chỉ (Nominatim vs Photon)</button>
+        <div id="${resId}"></div>
+      </div>`;
+
+    const attachHandler = () => {
+      setTimeout(() => {
+        const btn = document.getElementById(popupId);
+        const box = document.getElementById(resId);
+        if (!btn || !box) return;
+        btn.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          btn.disabled = true;
+          btn.textContent = "Đang tra cả 2 engine...";
+          try {
+            const params = new URLSearchParams({ lat: lat.toFixed(6), lng: lng.toFixed(6), engine: "both" });
+            const data = await apiFetch(`/api/v1/geocode/reverse-point?${params.toString()}`);
+            const fmtRow = (title, cls, r) => {
+              if (!r) return "";
+              const body = r.error
+                ? `<span style="color:#b91c1c">${escapeHtml(r.error)}</span>`
+                : escapeHtml(r.address || "Không tìm thấy địa chỉ");
+              return `
+                <div class="rev-cmp-row ${cls}">
+                  <div class="rev-cmp-head"><span>${title}</span><span>${r.elapsed_ms} ms</span></div>
+                  <div>${body}</div>
+                </div>`;
+            };
+            box.innerHTML = fmtRow("Nominatim", "", data.nominatim) + fmtRow("Photon", "photon", data.photon);
+            btn.textContent = "Tra lại";
+          } catch (err) {
+            box.innerHTML = `<div style="color:#b91c1c;margin-top:4px">${escapeHtml(err.message)}</div>`;
+            btn.textContent = "Thử lại";
+          } finally {
+            btn.disabled = false;
+          }
+        });
+      }, 30);
+    };
+
+    if (state.mapEngine === "google" && state.gMap && state.gInfoWindow) {
+      state.gInfoWindow.setContent(html);
+      state.gInfoWindow.setPosition({ lat, lng });
+      state.gInfoWindow.open(state.gMap);
+      attachHandler();
+    } else if (isLeafletMode() && state.lfMap && state.lfPopup) {
+      state.lfPopup.setLatLng([lat, lng]).setContent(html).openOn(state.lfMap);
+      attachHandler();
+    } else if (state.mlMap && state.mlPopup) {
+      state.mlPopup.setLngLat([lng, lat]).setHTML(html).addTo(state.mlMap);
+      attachHandler();
+    }
   }
 
   function buildInfoWindowHtml(p, idx, loadingAddr = false) {
@@ -1123,6 +1427,11 @@
     try {
       const resp = await fetch("/api/v1/admin/config", { credentials: "same-origin" });
       state.config = await resp.json();
+      if (state.config.search_provider) {
+        state.searchEngine = state.config.search_provider;
+        $("map-search-engine").value = state.config.search_provider;
+      }
+      updateSearchHint();
       updateBadges(
         state.config.daily_geocode_used,
         state.config.daily_geocode_limit,
@@ -1230,6 +1539,41 @@
     $("chk-markers").addEventListener("change", renderMapTrack);
     $("chk-stays").addEventListener("change", renderMapTrack);
     $("btn-resolve-all").addEventListener("click", resolveAllUncachedPoints);
+
+    // Map place search (Nominatim vs Photon)
+    $("map-search-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      clearTimeout(state.searchDebounceTimer);
+      executePlaceSearch();
+    });
+    $("map-search-engine").addEventListener("change", () => {
+      state.searchEngine = $("map-search-engine").value;
+      updateSearchHint();
+      if ($("map-search-input").value.trim()) {
+        executePlaceSearch();
+      }
+    });
+    $("map-search-input").addEventListener("input", () => {
+      const val = $("map-search-input").value.trim();
+      $("btn-map-search-clear").classList.toggle("hidden", !val && Object.keys(state.searchPins).length === 0);
+      clearTimeout(state.searchDebounceTimer);
+      if (!val) {
+        $("map-search-results").classList.add("hidden");
+        return;
+      }
+      // Auto-suggest only on Photon (built for live search-as-you-type autocomplete)
+      if ($("map-search-engine").value === "photon" && val.length >= 2) {
+        state.searchDebounceTimer = setTimeout(executePlaceSearch, 350);
+      }
+    });
+    $("btn-map-search-clear").addEventListener("click", () => {
+      $("map-search-input").value = "";
+      $("map-search-results").classList.add("hidden");
+      $("map-search-results").innerHTML = "";
+      $("btn-map-search-clear").classList.add("hidden");
+      clearSearchPins();
+      setToast("");
+    });
 
     $("chk-autorefresh").addEventListener("change", (e) => {
       if (state.autoRefreshTimer) { clearInterval(state.autoRefreshTimer); state.autoRefreshTimer = null; }

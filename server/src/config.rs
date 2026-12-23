@@ -11,6 +11,7 @@ pub enum RunMode {
 pub enum GeocoderProviderKind {
     Google,
     Nominatim,
+    Photon,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,10 +56,12 @@ pub struct AppConfig {
     // Redis
     pub redis_url: String,
 
-    // Maps & Reverse Geocoding
+    // Maps, Forward Search & Reverse Geocoding
     pub google_maps_api_key: String,
     pub geocoder_provider: GeocoderProviderKind,
+    pub search_provider: String,
     pub nominatim_url: String,
+    pub photon_url: String,
     pub daily_geocode_limit: i64,
     pub geocode_cache_ttl_days: i64,
     pub geocode_radius_meters: f64,
@@ -75,7 +78,14 @@ impl AppConfig {
 
         let geocoder_provider = match env_or("GEOCODER_PROVIDER", "nominatim").to_lowercase().as_str() {
             "google" => GeocoderProviderKind::Google,
+            "photon" => GeocoderProviderKind::Photon,
             _ => GeocoderProviderKind::Nominatim,
+        };
+
+        let search_provider = match env_or("SEARCH_PROVIDER", "both").to_lowercase().as_str() {
+            "nominatim" => "nominatim".to_string(),
+            "photon" => "photon".to_string(),
+            _ => "both".to_string(),
         };
 
         let metadata_db_backend = match env_or("METADATA_DB_BACKEND", "postgres")
@@ -126,7 +136,9 @@ impl AppConfig {
 
             google_maps_api_key: env::var("GOOGLE_MAPS_API_KEY").unwrap_or_default(),
             geocoder_provider,
+            search_provider,
             nominatim_url: env_or("NOMINATIM_URL", "https://nominatim.openstreetmap.org"),
+            photon_url: env_or("PHOTON_URL", "https://photon.komoot.io"),
             daily_geocode_limit: env_or("DAILY_GEOCODE_LIMIT", "2000").parse().unwrap_or(2000),
             geocode_cache_ttl_days: env_or("GEOCODE_CACHE_TTL_DAYS", "30")
                 .parse()

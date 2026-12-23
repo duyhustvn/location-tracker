@@ -138,6 +138,26 @@
             </div>
           </div>
 
+          <!-- Floating Place Search Bar (Nominatim vs Photon Comparison) -->
+          <div id="map-search-wrap" class="map-search-wrap">
+            <form id="map-search-form" class="map-search-bar" autocomplete="off">
+              <input
+                type="text"
+                id="map-search-input"
+                placeholder="Tìm địa điểm, địa chỉ hoặc lat, lng (vd: Keangnam, 21.017, 105.784)..."
+              />
+              <select id="map-search-engine" class="select-sm" title="Chọn công cụ tra cứu">
+                <option value="both" selected>So sánh (Cả 2)</option>
+                <option value="nominatim">Nominatim</option>
+                <option value="photon">Photon (gợi ý)</option>
+              </select>
+              <button type="submit" id="btn-map-search" class="btn btn-sm btn-primary" title="Tìm kiếm (Enter)">Tìm</button>
+              <button type="button" id="btn-map-search-clear" class="btn btn-sm btn-ghost hidden" title="Xóa kết quả & ghim">✕</button>
+            </form>
+            <div id="map-search-hint" class="map-search-hint">Nhấn Enter để so sánh song song Nominatim &amp; Photon · Bấm bất kỳ điểm nào trên bản đồ để tra ngược.</div>
+            <div id="map-search-results" class="map-search-results hidden"></div>
+          </div>
+
           <!-- Floating Summary Strip -->
           <div id="track-summary" class="track-summary hidden">
             <span><strong id="sum-device">—</strong></span>

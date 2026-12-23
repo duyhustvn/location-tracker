@@ -165,6 +165,36 @@ services:
       retries: 40
       start_period: 60s
 
+  photon:
+    image: eclipse-temurin:11-jre-jammy
+    container_name: lt_photon
+    profiles: ["photon"]
+    restart: unless-stopped
+    ports:
+      # Bound to localhost only; Rust server connects via PHOTON_URL=http://127.0.0.1:2322
+      - "127.0.0.1:2322:2322"
+    command:
+      - java
+      - -Xms512m
+      - -Xmx1536m
+      - -jar
+      - /photon/photon-0.7.4.jar
+      - -data-dir
+      - /photon
+      - -listen-ip
+      - 0.0.0.0
+      - -listen-port
+      - "2322"
+    volumes:
+      # Contains photon-0.7.4.jar + extracted photon_data/elasticsearch (Vietnam ES 5.6.16 index, ~252 MB)
+      - ./photon-data:/photon
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf 'http://127.0.0.1:2322/api?q=Hanoi&limit=1' >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
 volumes:
   kafka_data:
   clickhouse_data:
