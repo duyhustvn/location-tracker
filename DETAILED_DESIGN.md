@@ -248,7 +248,7 @@ Database mặc định: `location_tracker`.
 | `mongodb` | `lt_mongodb` | `127.0.0.1:27027` *(env `MONGODB_PORT`)* | `27017` | Nội bộ |
 | `redis` | `lt_redis` | `127.0.0.1:6379` | `6379` | Nội bộ |
 | `nominatim` | `lt_nominatim` | `127.0.0.1:8080` | `8080` | Nội bộ |
-| `photon` *(tùy chọn, `--profile photon`)* | `lt_photon` | `127.0.0.1:2322` | `2322` | Nội bộ (Forward Search Việt Nam, ~454 MiB RAM, 252 MB đĩa) |
+| `photon` *(tùy chọn, `--profile photon`)* | `lt_photon` | `127.0.0.1:2322` | `2322` | Nội bộ (Photon `1.3.0`, OpenSearch `3.8.0`, ~558 MiB RAM, `112 MB` index VN) |
 | `postgres` *(tùy chọn)* | `lt_postgres` | `127.0.0.1:5432` | `5432` | Nội bộ (không dùng khi chọn MongoDB) |
 
 ---
