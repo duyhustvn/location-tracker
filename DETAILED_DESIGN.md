@@ -221,7 +221,7 @@ Database mặc định: `location_tracker`.
   - `country` ← `country`, `place_id` ← `place_id`
 - **Google Geocoding API** (`language=vi`, timeout 8s, tùy chọn): ánh xạ từ `address_components` (`street_number`, `route`, `sublocality_level_1` / `administrative_area_level_3`, `administrative_area_level_2`, `administrative_area_level_1`, `country`).
 
-### 7.2. Đánh giá thực tế từ 55 bản ghi `geocode_cache` trên `DEMO` (Nominatim 5.3, `IMPORT_STYLE=address`)
+### 7.2. Đánh giá thực tế từ `geocode_cache` trên `DEMO` (Nominatim 5.3 — đã nâng cấp `IMPORT_STYLE=full` ngày `2026-12-24`)
 - **Độ phủ**: `formatted_address`, `ward`, `city`, `country`: **55/55 (100%)**; `street`: **50/55 (90,9%)**; số nhà dạng số ở đầu: **10/55 (18,2%)**; `district`: **0/55** *(do OSM đã cập nhật địa giới hành chính 2 cấp mới của Việt Nam)*.
 - **Vấn đề quan sát được**:
   - **87,3% (48/55)** dính `"Tổ dân phố XX"` và **100%** dính postcode 5 số + `"Việt Nam"` do lưu thẳng `display_name`.
@@ -248,7 +248,7 @@ Database mặc định: `location_tracker`.
 | `mongodb` | `lt_mongodb` | `127.0.0.1:27027` *(env `MONGODB_PORT`)* | `27017` | Nội bộ |
 | `redis` | `lt_redis` | `127.0.0.1:6379` | `6379` | Nội bộ |
 | `nominatim` | `lt_nominatim` | `127.0.0.1:8080` | `8080` | Nội bộ |
-| `photon` *(tùy chọn, `--profile photon`)* | `lt_photon` | `127.0.0.1:2322` | `2322` | Nội bộ (Photon `1.3.0`, OpenSearch `3.8.0`, ~558 MiB RAM, `112 MB` index VN) |
+| `photon` *(tùy chọn, `--profile photon`)* | `lt_photon` | `127.0.0.1:2322` | `2322` | Nội bộ (Photon `1.3.0` full POI, OpenSearch `3.8.0`, ~517 MiB RAM, `186 MB` index VN) |
 | `postgres` *(tùy chọn)* | `lt_postgres` | `127.0.0.1:5432` | `5432` | Nội bộ (không dùng khi chọn MongoDB) |
 
 ---

@@ -103,7 +103,7 @@ flowchart LR
 | **ADR-04** | **MongoDB 7 làm Metadata & L2 Spatial Cache** | Dữ liệu `devices` & `geocode_cache` phẳng, không cần `JOIN`; MongoDB có **`2dsphere` (`$nearSphere`)** ăn thẳng index và **TTL index tự dọn cache hết hạn**. | Đổi lại WiredTiger tốn RAM nền cao hơn Postgres (~170 MiB vs ~25 MiB idle). Vẫn giữ backend PostgreSQL/PostGIS tùy chọn qua `MetadataRepository` + `--migrate`. |
 | **ADR-05** | **Redis (`allkeys-lru`) làm Hot State & L1 Cache** | Gánh trạng thái nóng 1M thiết bị trong ~600 MB RAM (`<1ms`), giữ singleflight lock & quota ngày. | Tự đẩy các ô địa chỉ ít dùng khỏi RAM; dữ liệu gốc vẫn nằm ở MongoDB L2. |
 | **ADR-06** | **100% Self-Hosted Map (PMTiles) & Geocoding (Nominatim)** | `$0` chi phí bản quyền, hợp pháp lưu cache vĩnh viễn theo giấy phép **ODbL**. MapLibre GL fallback tự động sang Leaflet 2D Canvas. | Số nhà/POI của OSM tại VN ít hơn Google; có thể bổ sung chiến lược Hybrid Google cho Stay-points nếu cần. |
-| **ADR-07** | **Hybrid Geocoding: Photon `1.3.0` (Forward Search) + Nominatim `5.3` (Reverse)** | Đo thực tế trên `DEMO` (§5.3): **Photon `1.3.0` (OpenSearch 3.8, Java 21)** index thẳng từ `lt_nominatim` chỉ nặng **`112 MB`** (`346.020` tài liệu VN, `vi,en`, địa giới 2 cấp mới), **nhanh gấp 5×–10×** khi tìm xuôi; **Nominatim** chi tiết hơn khi tra ngược (ngõ, tổ dân phố, postcode). | Lưu ý: vì `lt_nominatim` hiện import ở chế độ `IMPORT_STYLE=address`, Photon `1.3.0` kế thừa sẽ thiếu POI (như *Landmark72*, *Hồ Hoàn Kiếm*); cần chuyển `lt_nominatim` sang `IMPORT_STYLE=full` rồi re-import nếu muốn tìm cả POI. |
+| **ADR-07** | **Hybrid Geocoding: Photon `1.3.0` (Forward Search) + Nominatim `5.3` (Reverse)** | Cả 2 cùng dùng dữ liệu **Vietnam `IMPORT_STYLE=full`** (`12/2026`, địa giới 2 cấp mới + **đầy đủ POI**): **Photon `1.3.0` (OpenSearch 3.8, Java 21)** chỉ **`186 MB`** (`480.160` docs), bắt cực chuẩn POI & đường không dấu Hà Nội (`Landmark 72` `69,8 ms` vs Nominatim `608,4 ms`); **Nominatim** chi tiết hơn khi tra ngược (đủ ngõ, tổ dân phố, postcode). | Chi phí tăng thêm rất nhỏ so với `address`-only: `lt_nominatim` `9,1 → 9,6 GB` (+0,5 GB), `lt_photon` `112 → 186 MB` (+74 MB). |
 
 ---
 
@@ -143,43 +143,40 @@ Chạy đối đầu trực tiếp trên **`4.536` điểm GPS thật** trên `D
 
 > **Sở cứ chọn giải pháp (ADR-04)**: Độ trễ và độ chính xác địa chỉ giữa 2 DB gần như tương đương (0 sai khác text vì dùng chung L3 Nominatim; sai số cầu vs ellipsoid WGS84 ở bán kính 20m không làm lệch ô nào). **MongoDB 7** được chọn mặc định vì có **TTL index tự dọn `expires_at`** và dễ shard ngang khi scale >1M user; **PostgreSQL/PostGIS** vẫn được giữ nguyên qua `MetadataRepository` + `--migrate` cho trường hợp ưu tiên tiết kiệm RAM hoặc cần phân tích GIS đa giác (geofence).
 
-### 5.3. Benchmark Search & Geocoding: Photon `0.7.4` vs Photon `1.3.0` vs Nominatim `5.3` (`2026-12-23` → `2026-12-24`)
+### 5.3. Benchmark Search & Geocoding: `IMPORT_STYLE=full` — Photon `1.3.0` vs Nominatim `5.3` (`2026-12-24`)
 
-So sánh trực tiếp trên `DEMO` (`127.0.0.1`):
-- **`lt_nominatim`**: `mediagis/nominatim:5.3` (`IMPORT_STYLE=address`, dữ liệu `2026-12-17`).
-- **`Photon 0.7.4`** *(cũ, đã thay thế)*: `photon-0.7.4.jar` (ES `5.6.16`), extract `photon-db-vn-250720` (`252 MB`, dữ liệu `2025-07-20`, có POI nhưng tên phường cũ).
-- **`Photon 1.3.0`** *(đang chạy production)*: `photon-1.3.0.jar` (**OpenSearch `3.8.0`**, Java `21`), export trực tiếp từ `lt_nominatim` (`346.020` tài liệu VN, `vi,en`, **`112 MB`**, dữ liệu `2026-12-17`, địa giới 2 cấp mới).
+Sau khi chuyển `lt_nominatim` sang **`IMPORT_STYLE=full`** (`2.273.235` dòng, `439.186` đối tượng có tên — tăng `+166.894` POI so với `address`) và export lại **Photon `1.3.0`** (**OpenSearch `3.8.0`**, Java `21`, **`480.160`** tài liệu VN, `vi,en`, **`186 MB`**):
 
-**A. Tìm kiếm xuôi (Forward Search)**
+**A. Tìm kiếm xuôi (Forward Search — đầy đủ cả địa chỉ lẫn POI)**
 
-| Từ khóa | Photon `0.7.4` *(07/2025, POI)* | Photon `1.3.0` *(12/2026, address)* | Nominatim `5.3` *(12/2026)* |
+| Từ khóa | Nominatim `5.3` (`full`, `127.0.0.1:8080`) | Photon `1.3.0` (`full`, `127.0.0.1:2322`) | Đánh giá |
 | :--- | :--- | :--- | :--- |
-| **`Đường Phạm Hùng`** | `701,6 ms` · *TP.HCM* | **`69,4 ms`** · *Đường Phạm Hùng, TDP 15, Cầu Giấy, Hà Nội* | `71,5 ms` · *Hòa Xuân, Hội An* |
-| **`Pham Hung Ha Noi`** | `27,1 ms` · *Bảo tàng Hà Nội* | **`58,3 ms`** · *Đường Phạm Hùng, Nhân Mỹ, Từ Liêm, Hà Nội* | `654,8 ms` · *Cầu Giấy, Hà Nội* |
-| **`Khuat Duy Tien`** | `13,4 ms` · *Pleiku, Gia Lai* | **`37,4 ms`** · *Đường Khuất Duy Tiến, Từ Liêm, Hà Nội* | `16,9 ms` · *Chư Sê, Gia Lai* |
-| **`Tran Duy Hung`** | `22,5 ms` · *Nam Định* | **`26,9 ms`** · *Đường Trần Duy Hưng, TDP 30, Yên Hoà, Hà Nội* | `25,7 ms` · *Thủy Dương, Huế* |
-| **`Ho Guom`** *(POI)* | **`13,7 ms`** · *Hồ Hoàn Kiếm, Hà Nội* | `21,0 ms` · *Cty CNC Hồ Gươm Bắc Ninh* *(thiếu POI hồ)* | `21,1 ms` · *Cty CNC Hồ Gươm Bắc Ninh* |
-| **`Landmark 72`** *(POI)* | **`24,3 ms`** · *Landmark72, E6 Phạm Hùng* | `81,5 ms` · `0` kết quả *(do `IMPORT_STYLE=address`)* | `682,5 ms` · *PetroVietnam Landmark (TP.HCM)* |
-| **`Phạm Hù`** *(prefix)* | **`20,8 ms`** | **`46,1 ms`** | `631,1 ms` |
+| **`Landmark 72`** *(POI)* | `608,4 ms` · *PetroVietnam Landmark (TP.HCM)* | **`69,8 ms`** · *Tòa nhà Landmark 72 - đường Phạm Hùng* | **Photon đúng & nhanh hơn 8,7×** |
+| **`Ho Guom`** *(không dấu)* | **`21,4 ms`** · *Hồ Hoàn Kiếm, P. Hoàn Kiếm, Hà Nội* | **`33,8 ms`** · *Hồ Hoàn Kiếm, Hoàn Kiếm, Hà Nội* | **Cả 2 đều đúng** |
+| **`Hồ Hoàn Kiếm`** | **`26,5 ms`** · *Hồ Hoàn Kiếm, P. Hoàn Kiếm, Hà Nội* | **`41,4 ms`** · *Hồ Hoàn Kiếm, Hoàn Kiếm, Hà Nội* | **Cả 2 đều đúng** |
+| **`Bệnh viện Bạch Mai`** | **`37,8 ms`** · *78, Đường Giải Phóng, Hà Nội* | **`40,3 ms`** · *78, Đường Giải Phóng, Hà Nội* | **Cả 2 đều đúng** |
+| **`Đại học Bách Khoa Hà Nội`** | **`32,4 ms`** · *1, Đường Đại Cồ Việt, Hà Nội* | **`37,2 ms`** · *1, Đường Đại Cồ Việt, Hà Nội* | **Cả 2 đều đúng** |
+| **`Khuat Duy Tien`** *(không dấu)* | `31,1 ms` · *Xã Chư Sê, Gia Lai* | **`32,0 ms`** · *Đường Khuất Duy Tiến, Yên Hoà, Hà Nội* | **Photon đúng vùng Hà Nội** |
+| **`Tran Duy Hung`** *(không dấu)* | `35,6 ms` · *Thủy Dương, Huế* | **`30,2 ms`** · *Đường Trần Duy Hưng, Yên Hoà, Hà Nội* | **Photon đúng vùng Hà Nội** |
+| **`Phạm Hù`** *(prefix)* | `72,1 ms` | **`26,1 ms`** | **Photon nhanh hơn 2,8×** |
 
-**B. Tra ngược (Reverse Geocode)**
+**B. Tra ngược (Reverse Geocode — tọa độ GPS thật)**
 
-| Điểm tọa độ | Photon `0.7.4` *(07/2025)* | Photon `1.3.0` *(12/2026)* | Nominatim `5.3` *(12/2026)* |
-| :--- | :--- | :--- | :--- |
-| **Hồ Gươm** `(21.028511, 105.854165)` | `8,0 ms` · *Hà Nội, Việt Nam* | **`17,9 ms`** · *17, Phố Trần Nguyên Hãn, Hoàn Kiếm, Hà Nội* | **`43,5 ms`** · *79, Phố Đinh Tiên Hoàng, TDP Tràng Tiền, P. Hoàn Kiếm, Hà Nội, 10140* |
-| **Ngõ 137 Khuất Duy Tiến** | `9,1 ms` · *Thanh Xuân Bắc* *(cũ)* | **`21,8 ms`** · *143, Khuất Duy Tiến, Đại Mỗ, Hà Nội* *(mới)* | **`70,2 ms`** · *143, Ngõ 137 Đường Khuất Duy Tiến, P. Đại Mỗ, Hà Nội, 12010* |
-| **Ngõ 67B Lương Thế Vinh** | `7,5 ms` · *Tân Triều* *(cũ)* | **`20,3 ms`** · *Ngõ 67B Lương Thế Vinh, Phùng Khoang, Đại Mỗ* | **`21,8 ms`** · *Ngõ 67B Lương Thế Vinh, Phùng Khoang, P. Đại Mỗ, Hà Nội, 12010* |
-| **Landmark72** `(21.016982, 105.784186)` | `32,8 ms` · *Cadilas Landmark72...* | `119,9 ms` · *E6, Đường Phạm Hùng, TDP 9, Yên Hoà, Hà Nội* | `47,4 ms` · *E6, Đường Phạm Hùng, TDP 9, P. Yên Hòa, Hà Nội, 11312* |
+| Điểm tọa độ | Nominatim `5.3` (`full`) | Photon `1.3.0` (`full`) |
+| :--- | :--- | :--- |
+| **Landmark72** `(21.016982, 105.784186)` | **`40,5 ms`** · *Cadilas Landmark72 Royal Residence, E6, Đường Phạm Hùng, TDP 9, P. Yên Hòa, Hà Nội* | `98,4 ms` · *Cadilas Landmark72 Royal Residence, E6, Đường Phạm Hùng, TDP 9, Yên Hoà, Hà Nội* |
+| **Ngõ 137 Khuất Duy Tiến** | **`30,3 ms`** · *143, Ngõ 137 Đường Khuất Duy Tiến, P. Đại Mỗ, Hà Nội, 12010* | `22,8 ms` · *143, Khuất Duy Tiến, Đại Mỗ, Hà Nội* |
+| **Hồ Gươm** `(21.028511, 105.854165)` | **`51,1 ms`** · *UBND TP Hà Nội, 79, Phố Đinh Tiên Hoàng, TDP Tràng Tiền, P. Hoàn Kiếm, Hà Nội* | `21,4 ms` · *HĐND TP Hà Nội, 17, Phố Trần Nguyên Hãn, TDP Lý Thái Tổ 2, Hoàn Kiếm, Hà Nội* |
 
-**C. Tài nguyên thực tế (`docker stats` trên `DEMO`)**
+**C. Tài nguyên thực tế (`DEMO`, chế độ `IMPORT_STYLE=full`)**
 
-| Container | RAM | Dung lượng đĩa | Ghi chú |
+| Container | RAM lúc đo | Dung lượng đĩa | So với bản `address`-only |
 | :--- | ---: | ---: | :--- |
-| **`lt_photon` (`1.3.0`, OpenSearch 3.8)** | **`557,9 MiB`** | **`112 MB`** | Nhỏ hơn **2,2×** so với `0.7.4` (`252 MB`), đồng bộ địa giới mới |
-| **`lt_photon` (`0.7.4`, ES 5.6)** *(cũ)* | `553,7 MiB` | `252 MB` | Đã gỡ sau khi nâng cấp |
-| **`lt_nominatim` (`5.3`, PG 16)** | `2,34 GiB` | ~`9,1 GB` | Đầy đủ số nhà, ngõ, postcode |
+| **`lt_photon` (`1.3.0`, OpenSearch 3.8)** | **`516,7 MiB`** | **`186 MB`** | `+74 MB` đĩa (`112 → 186 MB`), vẫn nhỏ hơn ES 5.6 cũ (`252 MB`) |
+| **`lt_nominatim` (`5.3`, PG 16)** | `5,21 GiB` *(gồm page cache sau import)* | **`9,6 GB`** | `+0,5 GB` đĩa (`9,1 → 9,6 GB`) |
+| **`lt_server` (`Rust Axum`)** | **`46,2 MiB`** | — | — |
 
-> **Sở cứ chọn giải pháp (ADR-07)**: Đã nâng `lt_photon` lên **`1.3.0` (`OpenSearch 3.8.0`, Java 21)** vì cùng mức RAM (`~558 MiB`), index nhỏ hơn **2,2×** (`112 MB`), khớp chuẩn địa giới 2 cấp mới và tìm đường Hà Nội nhanh & chính xác hơn nhiều so với Nominatim. *Bước tối ưu tiếp theo nếu cần tìm POI (`Landmark 72`, `Hồ Hoàn Kiếm`)*: đổi `IMPORT_STYLE=full` cho `lt_nominatim` rồi chạy lại `photon-1.3.0 import` (~100 giây).
+> **Sở cứ chọn giải pháp (ADR-07)**: Chuyển `lt_nominatim` sang **`IMPORT_STYLE=full`** + **Photon `1.3.0`** chỉ tăng thêm tổng cộng `~0,6 GB` ổ đĩa nhưng giải quyết triệt để thiếu hụt POI trên cả 2 engine (bắt được *Landmark 72*, *Hồ Hoàn Kiếm*, bệnh viện, trường học, đồng thời giữ chuẩn địa giới 2 cấp mới `12/2026`). *Cải tiến tiếp theo nếu cần*: truyền tọa độ tâm bản đồ (`lat`/`lon` bias) cho các truy vấn đường trùng tên nhiều tỉnh như *Đường Phạm Hùng*.
 
 ---
 
